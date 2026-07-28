@@ -1,0 +1,38 @@
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.memory.manager import MemoryManager
+from app.tools.base import Tool
+from app.tools.code_execution import CodeExecutionTool
+from app.tools.memory_recall import MemoryRecallTool
+from app.tools.schemas import schemas_for_task
+from app.tools.web_search import WebSearchTool
+
+
+class ToolRegistry:
+    """Holds tool instances and dispatches calls by name (SPEC.md section 5)."""
+
+    def __init__(self, session_factory: Callable[[], AsyncSession], memory_manager: MemoryManager) -> None:
+        self._tools: dict[str, Tool] = {
+            "web_search": WebSearchTool(),
+            "code_execution": CodeExecutionTool(),
+            "memory_recall": MemoryRecallTool(session_factory, memory_manager),
+        }
+
+    def schemas_for_task(self, *, offline: bool) -> list[dict[str, Any]]:
+        return schemas_for_task(offline=offline)
+
+    async def dispatch(self, name: str, args: dict[str, Any], *, offline: bool) -> dict[str, Any]:
+        if offline and name == "web_search":
+            # Defense-in-depth: grammar/schema shouldn't offer this tool at all when
+            # offline, but reject explicitly rather than attempting network I/O.
+            return {"error": "tool_unavailable_offline", "detail": "web_search is disabled in offline mode"}
+
+        tool = self._tools.get(name)
+        if tool is None:
+            return {"error": "unknown_tool", "detail": f"No such tool: {name}"}
+
+        return await tool.execute(args)

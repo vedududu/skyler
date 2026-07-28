@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.runtime
+models/*.gguf
+.pytest_cache/
+*.egg-info/
+.ruff_cache/

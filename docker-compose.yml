@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: skyler
+      POSTGRES_USER: skyler
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U skyler"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # CPU-only host (SPEC.md 3.1) — no CUDA, Qwen2.5-7B-Instruct Q4_K_M via llama.cpp.
+  # Drop the .gguf file into ./models before starting (see models/README.md).
+  llama-server:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro
+    command: >
+      -m /models/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
+      --host 0.0.0.0 --port 8080
+      --ctx-size 8192
+      --threads ${LLAMA_THREADS:-4}
+    ports:
+      - "127.0.0.1:8080:8080"
+    deploy:
+      resources:
+        limits:
+          # Favor the LLM container for CPU on the modest target hardware (SPEC.md 9) —
+          # Postgres and FastAPI are comparatively lightweight.
+          cpus: "3.0"
+
+  fastapi-app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      llama-server:
+        condition: service_started
+    env_file:
+      - .env.runtime  # SKYLER_SECRET_* bridged from the host OS keyring; see scripts/run.*
+    environment:
+      SKYLER_POSTGRES_HOST: postgres
+      SKYLER_POSTGRES_PORT: "5432"
+      SKYLER_POSTGRES_DB: skyler
+      SKYLER_POSTGRES_USER: skyler
+      SKYLER_LOCAL_LLM_BASE_URL: http://llama-server:8080
+      SKYLER_HOST: 0.0.0.0
+      SKYLER_PORT: "8000"
+    volumes:
+      # Lets the app spawn ephemeral sandbox containers for code_execution (SPEC.md 5.2, 9).
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      # LAN-accessible per SPEC.md 7.1 (API-key auth is required on every request).
+      - "0.0.0.0:8000:8000"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+
+  # Not a long-running service — the code_execution tool spawns ephemeral containers
+  # from this image on demand via the Docker socket (SPEC.md 5.2). Build it with:
+  #   docker compose build sandbox
+  sandbox:
+    build: ./sandbox
+    image: skyler-sandbox:latest
+    profiles: ["build-only"]
+
+volumes:
+  postgres_data:

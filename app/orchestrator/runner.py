@@ -1,0 +1,367 @@
+"""The ReAct loop itself — SPEC.md sections 2, 3, 6. One TaskRunner drives one
+task from wherever it left off (fresh, or resumed from persisted TaskStep
+rows after a crash) through to completion, failure, or cancellation.
+
+Escalation is handled inline: when the repeated-action detector says the
+*next* action would make this a stuck loop, we pause *before* executing it,
+ask for approval, and if granted, ask the cloud model for a fresh action for
+this same step instead — so nothing is executed twice.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.config import get_settings
+from app.db.models import Escalation, FailureReason, Task, TaskSource, TaskStatus, TaskStep
+from app.llm.base import ChatMessage, LLMResponse, ToolCall
+from app.llm.router import PROVIDER_LOCAL, LLMRouter
+from app.memory.manager import MemoryManager
+from app.orchestrator.budget import BudgetTracker
+from app.orchestrator.escalation import recommend_provider
+from app.orchestrator.events import (
+    ApprovalNeededEvent,
+    BudgetExceededEvent,
+    Event,
+    StepEvent,
+    TaskCompleteEvent,
+    TaskFailedEvent,
+)
+from app.orchestrator.loop_safety import RepeatedActionDetector
+from app.orchestrator.prompts import (
+    build_memory_extraction_prompt,
+    build_system_prompt,
+    build_voice_summary_prompt,
+)
+from app.tools.base import ToolDispatchError
+from app.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+SessionFactory = Callable[[], AsyncSession]
+
+
+class TaskRunner:
+    def __init__(
+        self,
+        task_id: uuid.UUID,
+        session_factory: SessionFactory,
+        llm_router: LLMRouter,
+        tool_registry: ToolRegistry,
+        memory_manager: MemoryManager,
+        budget_tracker: BudgetTracker,
+    ) -> None:
+        self._task_id = task_id
+        self._session_factory = session_factory
+        self._llm_router = llm_router
+        self._tools = tool_registry
+        self._memory = memory_manager
+        self._budget = budget_tracker
+
+        self._cancelled = False
+        self._approval_future: asyncio.Future[tuple[bool, str | None]] | None = None
+        self._escalation_result: LLMResponse | None = None
+
+    def cancel(self) -> None:
+        """SPEC.md 6.5 — accepted at any point, including while awaiting approval."""
+        self._cancelled = True
+        if self._approval_future is not None and not self._approval_future.done():
+            self._approval_future.cancel()
+
+    def submit_approval(self, approved: bool, provider: str | None = None) -> None:
+        if self._approval_future is not None and not self._approval_future.done():
+            self._approval_future.set_result((approved, provider))
+
+    async def run(self) -> AsyncIterator[Event]:
+        """Thin safety-net wrapper around _run_inner(): any exception the inner
+        loop doesn't already handle itself (a missing optional dependency, an
+        unexpected bug in a tool/backend) must still surface as a clean
+        task_failed event and mark the DB row failed — not crash the caller
+        (e.g. the WebSocket connection) with a raw traceback and leave the task
+        stuck at status=running forever."""
+        try:
+            async for event in self._run_inner():
+                yield event
+        except Exception as exc:
+            logger.exception("Unexpected error running task %s", self._task_id)
+            async with self._session_factory() as session:
+                await self._mark_task(session, TaskStatus.failed, failure_reason=FailureReason.error)
+            yield TaskFailedEvent(reason="error", detail=str(exc))
+
+    async def _run_inner(self) -> AsyncIterator[Event]:
+        settings = get_settings()
+
+        async with self._session_factory() as session:
+            # Eager-load steps explicitly: a plain session.get() + lazy attribute
+            # access would raise MissingGreenlet under AsyncSession.
+            stmt = select(Task).options(selectinload(Task.steps)).where(Task.id == self._task_id)
+            task = (await session.execute(stmt)).scalar_one_or_none()
+            if task is None:
+                raise ValueError(f"Unknown task_id: {self._task_id}")
+
+            existing_steps = list(task.steps)
+            step_number = existing_steps[-1].step_number + 1 if existing_steps else 1
+            max_steps = task.max_steps or settings.max_steps
+
+            memory_context = await self._memory.retrieve_context(session, task.goal)
+            system_prompt = build_system_prompt(task.goal, memory_context, offline=task.offline)
+            messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
+            for step in existing_steps:
+                messages.extend(_replay_step_messages(step))
+
+            goal, offline, source = task.goal, task.offline, task.source
+            task.status = TaskStatus.running
+            await session.commit()
+
+        detector = RepeatedActionDetector(settings.repeated_action_threshold)
+        tool_schemas = self._tools.schemas_for_task(offline=offline)
+
+        while True:
+            if self._cancelled:
+                async with self._session_factory() as session:
+                    await self._mark_task(session, TaskStatus.cancelled, failure_reason=FailureReason.cancelled)
+                yield TaskFailedEvent(reason="cancelled", detail="Task cancelled by user")
+                return
+
+            if step_number > max_steps:
+                async with self._session_factory() as session:
+                    await self._mark_task(session, TaskStatus.failed, failure_reason=FailureReason.max_steps_exceeded)
+                yield TaskFailedEvent(reason="max_steps_exceeded", detail=f"Exceeded {max_steps} steps")
+                return
+
+            try:
+                response = await self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas)
+            except ToolDispatchError as exc:
+                async with self._session_factory() as session:
+                    await self._mark_task(session, TaskStatus.failed, failure_reason=FailureReason.error)
+                yield TaskFailedEvent(reason="error", detail=str(exc))
+                return
+
+            if response.final_answer is not None:
+                async for event in self._complete_task(goal, offline, source, response.final_answer):
+                    yield event
+                return
+
+            tool_call = response.tool_call
+            assert tool_call is not None
+
+            if detector.would_be_stuck(tool_call.name, tool_call.arguments):
+                async for event in self._try_escalate(
+                    session_factory=self._session_factory,
+                    step_number=step_number,
+                    tool_call=tool_call,
+                    messages=messages,
+                    tool_schemas=tool_schemas,
+                ):
+                    yield event
+                detector.reset()
+                escalated = self._escalation_result
+                self._escalation_result = None
+                if escalated is not None:
+                    response = escalated
+                    if response.final_answer is not None:
+                        async for event in self._complete_task(goal, offline, source, response.final_answer):
+                            yield event
+                        return
+                    tool_call = response.tool_call
+                    assert tool_call is not None
+
+            observation = await self._tools.dispatch(tool_call.name, tool_call.arguments, offline=offline)
+            detector.record(tool_call.name, tool_call.arguments)
+
+            async with self._session_factory() as session:
+                await self._persist_step(session, step_number, response, tool_call, observation)
+
+            messages.append(ChatMessage(role="assistant", content=_format_action(tool_call)))
+            messages.append(ChatMessage(role="tool", content=json.dumps(observation), name=tool_call.name))
+
+            yield StepEvent(
+                step_number=step_number,
+                thought=response.thought,
+                action={"tool": tool_call.name, "arguments": tool_call.arguments},
+                observation=observation,
+            )
+            step_number += 1
+
+    async def _try_escalate(
+        self,
+        *,
+        session_factory: SessionFactory,
+        step_number: int,
+        tool_call: ToolCall,
+        messages: list[ChatMessage],
+        tool_schemas: list[dict],
+    ) -> AsyncIterator[Event]:
+        """Yields ApprovalNeededEvent/BudgetExceededEvent as they happen, and
+        leaves the outcome in self._escalation_result (a fresh cloud
+        LLMResponse if approved and completed, else None) for the caller to
+        read once this generator is exhausted.
+
+        This has to be a generator rather than a plain function returning a
+        value: the ApprovalNeededEvent must actually reach the client (over
+        the WebSocket) *before* we start waiting on their response, otherwise
+        nothing could ever approve it — buffering events until the whole
+        escalation resolves would deadlock.
+        """
+        settings = get_settings()
+        self._escalation_result = None
+
+        async with session_factory() as session:
+            if not await self._budget.has_budget(session):
+                yield BudgetExceededEvent()
+                return
+
+        recommendation = recommend_provider(tool_call, "got stuck repeating the same action")
+        estimated_cost = self._llm_router.estimate_cost_usd(recommendation.provider, estimated_prompt_tokens=2000)
+
+        async with session_factory() as session:
+            escalation = Escalation(
+                task_id=self._task_id,
+                step_number=step_number,
+                recommended_provider=recommendation.provider,
+                chosen_provider=None,
+                approved=None,
+            )
+            session.add(escalation)
+            await session.commit()
+            escalation_id = escalation.id
+
+        # Future must exist before the event goes out, or a fast client's
+        # approval could arrive while there's nothing listening for it.
+        self._approval_future = asyncio.get_event_loop().create_future()
+        yield ApprovalNeededEvent(
+            recommended_provider=recommendation.provider,
+            rationale=recommendation.rationale,
+            estimated_cost_usd=estimated_cost,
+        )
+
+        try:
+            approved, chosen_provider = await asyncio.wait_for(
+                self._approval_future, timeout=settings.approval_timeout_seconds
+            )
+        except (TimeoutError, asyncio.CancelledError):
+            approved, chosen_provider = False, None
+        finally:
+            self._approval_future = None
+
+        chosen_provider = chosen_provider or recommendation.provider
+
+        async with session_factory() as session:
+            escalation = await session.get(Escalation, escalation_id)
+            escalation.approved = approved
+            escalation.chosen_provider = chosen_provider if approved else None
+            await session.commit()
+
+        if not approved:
+            return
+
+        try:
+            cloud_response = await self._llm_router.backend_for(chosen_provider).step(messages, tool_schemas)
+        except ToolDispatchError:
+            return  # cloud call itself failed transiently; fall back to local's action
+
+        cost = self._llm_router.actual_cost_usd(chosen_provider, cloud_response.usage)
+        async with session_factory() as session:
+            escalation = await session.get(Escalation, escalation_id)
+            escalation.cost_usd = cost
+            await session.commit()
+
+        self._escalation_result = cloud_response
+
+    async def _complete_task(
+        self, goal: str, offline: bool, source: TaskSource, result: str
+    ) -> AsyncIterator[Event]:
+        voice_summary = None
+        if source == TaskSource.voice:
+            voice_summary = await self._generate_voice_summary(result)
+
+        async with self._session_factory() as session:
+            await self._write_memories(session, goal, result)
+            await self._mark_task(session, TaskStatus.success, result=result, voice_summary=voice_summary)
+
+        yield TaskCompleteEvent(result=result, status="success", voice_summary=voice_summary)
+
+    async def _generate_voice_summary(self, result: str) -> str:
+        messages = [ChatMessage(role="user", content=build_voice_summary_prompt(result))]
+        response = await self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas=[])
+        return response.final_answer or response.thought or result
+
+    async def _write_memories(self, session: AsyncSession, goal: str, result: str) -> None:
+        messages = [ChatMessage(role="user", content=build_memory_extraction_prompt(goal, result))]
+        response = await self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas=[])
+        raw = response.final_answer or "{}"
+        fallback = {"episode_summary": f"{goal} -> {result[:200]}", "facts": []}
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                parsed = fallback
+        except json.JSONDecodeError:
+            parsed = fallback
+
+        await self._memory.write_task_memories(
+            session,
+            task_id=self._task_id,
+            episode_summary=parsed.get("episode_summary", f"{goal} -> {result[:200]}"),
+            new_facts=parsed.get("facts", []),
+        )
+
+    async def _persist_step(
+        self,
+        session: AsyncSession,
+        step_number: int,
+        response: LLMResponse,
+        tool_call: ToolCall,
+        observation: dict,
+    ) -> None:
+        session.add(
+            TaskStep(
+                task_id=self._task_id,
+                step_number=step_number,
+                thought=response.thought,
+                action_json={"tool": tool_call.name, "arguments": tool_call.arguments},
+                observation_json=observation,
+                provider_used=response.provider,
+            )
+        )
+        await session.commit()
+
+    async def _mark_task(
+        self,
+        session: AsyncSession,
+        status: TaskStatus,
+        *,
+        failure_reason: FailureReason | None = None,
+        result: str | None = None,
+        voice_summary: str | None = None,
+    ) -> None:
+        task = await session.get(Task, self._task_id)
+        if task is None:
+            return  # e.g. run() failed before the task_id was even confirmed to exist
+        task.status = status
+        task.failure_reason = failure_reason
+        task.result = result
+        task.voice_summary = voice_summary
+        task.completed_at = datetime.now(UTC)
+        await session.commit()
+
+
+def _format_action(tool_call: ToolCall) -> str:
+    return json.dumps({"tool": tool_call.name, "arguments": tool_call.arguments})
+
+
+def _replay_step_messages(step: TaskStep) -> list[ChatMessage]:
+    if step.action_json is None:
+        return []
+    messages = [ChatMessage(role="assistant", content=json.dumps(step.action_json))]
+    if step.observation_json is not None:
+        messages.append(
+            ChatMessage(role="tool", content=json.dumps(step.observation_json), name=step.action_json.get("tool"))
+        )
+    return messages

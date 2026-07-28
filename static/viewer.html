@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Skyler — Task Runner</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.4rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; font-size: 0.9rem; }
+  input[type=text], input[type=password], textarea {
+    width: 100%; box-sizing: border-box; padding: 0.5rem; font-size: 1rem;
+    border: 1px solid #ccc; border-radius: 4px; margin-top: 0.25rem;
+  }
+  textarea { resize: vertical; min-height: 3rem; }
+  .row { display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem; }
+  button {
+    padding: 0.5rem 1rem; font-size: 1rem; border: none; border-radius: 4px;
+    background: #2563eb; color: white; cursor: pointer; margin-top: 1rem; margin-right: 0.5rem;
+  }
+  button:disabled { background: #94a3b8; cursor: not-allowed; }
+  button.secondary { background: #64748b; }
+  button.approve { background: #16a34a; }
+  button.deny { background: #dc2626; }
+  #log { margin-top: 1.5rem; border-top: 1px solid #ddd; padding-top: 1rem; }
+  .entry { padding: 0.6rem 0.8rem; border-radius: 6px; margin-bottom: 0.5rem; font-size: 0.92rem; }
+  .thought { background: #f1f5f9; }
+  .approval { background: #fef9c3; }
+  .complete { background: #dcfce7; font-weight: 600; }
+  .failed { background: #fee2e2; font-weight: 600; }
+  .status { background: #e0e7ff; }
+  pre { white-space: pre-wrap; word-break: break-word; margin: 0.3rem 0 0; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+  <h1>Skyler — Task Runner</h1>
+  <p style="color:#666; font-size:0.9rem;">Create a task and watch it run step by step, live.</p>
+
+  <label>API key</label>
+  <input type="password" id="apiKey" placeholder="dev-local-key">
+
+  <label>Goal</label>
+  <textarea id="goal" placeholder="e.g. Calculate 15 * 7 using code">Calculate 15 * 7 using code and tell me the result</textarea>
+
+  <div class="row">
+    <input type="checkbox" id="offline" checked>
+    <label style="margin:0;">Offline mode (no web search / cloud escalation)</label>
+  </div>
+
+  <button id="runBtn">Run Task</button>
+  <button id="cancelBtn" class="secondary" disabled>Cancel</button>
+
+  <div id="log"></div>
+
+<script>
+const apiKeyInput = document.getElementById('apiKey');
+apiKeyInput.value = localStorage.getItem('skyler_api_key') || '';
+apiKeyInput.addEventListener('change', () => localStorage.setItem('skyler_api_key', apiKeyInput.value));
+
+const runBtn = document.getElementById('runBtn');
+const cancelBtn = document.getElementById('cancelBtn');
+const log = document.getElementById('log');
+let socket = null;
+
+function addEntry(cls, html) {
+  const div = document.createElement('div');
+  div.className = 'entry ' + cls;
+  div.innerHTML = html;
+  log.appendChild(div);
+  div.scrollIntoView({ behavior: 'smooth', block: 'end' });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function runTask() {
+  const apiKey = apiKeyInput.value.trim();
+  const goal = document.getElementById('goal').value.trim();
+  const offline = document.getElementById('offline').checked;
+  if (!apiKey || !goal) {
+    alert('Please fill in both the API key and a goal.');
+    return;
+  }
+
+  log.innerHTML = '';
+  runBtn.disabled = true;
+  cancelBtn.disabled = false;
+  addEntry('status', 'Creating task...');
+
+  let taskId;
+  try {
+    const res = await fetch('/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+      body: JSON.stringify({ goal, offline, source: 'text' }),
+    });
+    if (!res.ok) {
+      const body = await res.text();
+      addEntry('failed', `Failed to create task (HTTP ${res.status}): ${escapeHtml(body)}`);
+      runBtn.disabled = false;
+      cancelBtn.disabled = true;
+      return;
+    }
+    ({ task_id: taskId } = await res.json());
+  } catch (e) {
+    addEntry('failed', 'Could not reach the server: ' + escapeHtml(e.message));
+    runBtn.disabled = false;
+    cancelBtn.disabled = true;
+    return;
+  }
+
+  addEntry('status', `Task created (id: ${taskId}). Connecting...`);
+
+  const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  socket = new WebSocket(`${wsProtocol}//${location.host}/ws/tasks/${taskId}?api_key=${encodeURIComponent(apiKey)}`);
+
+  socket.onopen = () => addEntry('status', 'Connected. Watching the task run...');
+
+  socket.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+
+    if (data.type === 'step') {
+      addEntry('thought', `
+        <div><strong>Step ${data.step_number}</strong> — 💭 ${escapeHtml(data.thought)}</div>
+        <div>🔧 <code>${escapeHtml(data.action.tool)}</code>(${escapeHtml(JSON.stringify(data.action.arguments))})</div>
+        <pre>${escapeHtml(JSON.stringify(data.observation, null, 2))}</pre>
+      `);
+    } else if (data.type === 'approval_needed') {
+      const entry = document.createElement('div');
+      entry.className = 'entry approval';
+      entry.innerHTML = `
+        <div>⚠️ Skyler wants to escalate to <strong>${escapeHtml(data.recommended_provider)}</strong></div>
+        <div>${escapeHtml(data.rationale)} (est. $${data.estimated_cost_usd.toFixed(3)})</div>
+      `;
+      const approveBtn = document.createElement('button');
+      approveBtn.className = 'approve';
+      approveBtn.textContent = 'Approve';
+      approveBtn.onclick = () => { socket.send(JSON.stringify({ type: 'approve', provider: data.recommended_provider })); entry.style.opacity = 0.5; };
+      const denyBtn = document.createElement('button');
+      denyBtn.className = 'deny';
+      denyBtn.textContent = 'Deny';
+      denyBtn.onclick = () => { socket.send(JSON.stringify({ type: 'deny' })); entry.style.opacity = 0.5; };
+      entry.appendChild(approveBtn);
+      entry.appendChild(denyBtn);
+      log.appendChild(entry);
+    } else if (data.type === 'budget_exceeded') {
+      addEntry('failed', '💰 Budget cap reached — staying on the local model.');
+    } else if (data.type === 'task_complete') {
+      addEntry('complete', `✅ Done: ${escapeHtml(data.result)}` + (data.voice_summary ? `<br>🔊 ${escapeHtml(data.voice_summary)}` : ''));
+      runBtn.disabled = false;
+      cancelBtn.disabled = true;
+    } else if (data.type === 'task_failed') {
+      addEntry('failed', `❌ Failed (${escapeHtml(data.reason)}): ${escapeHtml(data.detail)}`);
+      runBtn.disabled = false;
+      cancelBtn.disabled = true;
+    }
+  };
+
+  socket.onerror = () => addEntry('failed', 'WebSocket connection error.');
+  socket.onclose = () => { runBtn.disabled = false; cancelBtn.disabled = true; };
+}
+
+runBtn.addEventListener('click', runTask);
+cancelBtn.addEventListener('click', () => {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: 'cancel' }));
+  }
+});
+</script>
+</body>
+</html>
