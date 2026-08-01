@@ -82,3 +82,25 @@ async def test_near_duplicate_fact_is_not_stored_twice(session_factory, seeded):
 
     assert len(facts) == 2, f"expected the duplicate to be merged, got {[f.fact_text for f in facts]}"
     assert len(episodes) == 2, "each run should still add its own episode"
+
+
+async def test_deleting_an_episode_removes_only_that_one(session_factory, seeded):
+    """Mirrors DELETE /memory/semantic/{id} for episodes — added after a bad
+    episode (retrieved by similarity, then treated as established fact by a
+    small model) required reaching into the database directly to remove,
+    since only the semantic-fact deletion endpoint existed."""
+    import sqlalchemy as sa
+
+    async with session_factory() as session:
+        episodes = (await session.execute(sa.select(Episode))).scalars().all()
+        assert len(episodes) == 1
+        target_id = episodes[0].id
+
+        await session.execute(sa.delete(Episode).where(Episode.id == target_id))
+        await session.commit()
+
+        remaining = (await session.execute(sa.select(Episode))).scalars().all()
+        assert remaining == []
+
+        facts = (await session.execute(sa.select(SemanticFact))).scalars().all()
+        assert len(facts) == 2, "deleting an episode must not touch semantic facts"

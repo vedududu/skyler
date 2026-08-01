@@ -79,6 +79,17 @@ async def list_episodes(limit: int = 100, session: AsyncSession = Depends(get_se
     return (await session.execute(stmt)).scalars().all()
 
 
+@router.delete("/memory/episodic/{episode_id}", status_code=204)
+async def delete_episode(episode_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> None:
+    """Symmetric with DELETE /memory/semantic/{id} (SPEC.md 7.2 only specifies
+    the semantic one, but episodes need the same escape hatch: a wrong episode
+    summary is retrieved by similarity like any other, and a small model tends
+    to treat it as established fact rather than one specific past instance —
+    which previously required reaching into the database directly to fix."""
+    await session.execute(delete(Episode).where(Episode.id == episode_id))
+    await session.commit()
+
+
 @router.get("/budget", response_model=BudgetOut)
 async def get_budget(session: AsyncSession = Depends(get_session)) -> BudgetOut:
     settings = get_settings()

@@ -15,7 +15,11 @@ _BASE_INSTRUCTIONS = (
     "to see a value. "
     "Every code_execution call runs in a brand-new sandbox with nothing carried over: "
     "variables, files, and imports from an earlier call do not exist. Each snippet must "
-    "be self-contained and print what you need to know."
+    "be self-contained and print what you need to know. "
+    "There is no tool for saving to memory, and you do not need one — anything durable "
+    "from this task is stored automatically once it finishes. memory_recall only reads "
+    "what was saved by *earlier* tasks, so it cannot confirm something you were just "
+    "told. If the user asks you to remember something, simply acknowledge it and finish."
 )
 
 _OFFLINE_NOTE = (

@@ -39,7 +39,21 @@ class MemoryContext:
             lines.append("Known facts:")
             lines.extend(f"- {fact}" for fact in self.semantic_facts)
         if self.episode_summaries:
-            lines.append("Relevant past tasks:")
+            # Retrieval is by text similarity, so a past episode about a
+            # *different* subject can surface here just for sharing phrasing
+            # with the current goal (e.g. a past "does country X have prime
+            # ministers?" episode surfacing for a different country). Without
+            # this caveat a small model tends to treat retrieved episodes as
+            # general rules and misapply a conclusion that was only ever true
+            # for the earlier, different case.
+            lines.append(
+                "Relevant past tasks — each of these was about one specific subject "
+                "(a particular country, person, or item), not a general rule. Find "
+                "the subject named in each summary below, and compare it to the "
+                "subject of the current goal. If they are not the same subject, "
+                "this memory does not apply — ignore its conclusion completely and "
+                "answer the current goal from your own general knowledge instead:"
+            )
             lines.extend(f"- {summary}" for summary in self.episode_summaries)
         return "\n".join(lines)
 
