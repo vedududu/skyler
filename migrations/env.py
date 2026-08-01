@@ -14,7 +14,10 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", build_database_url())
+# Only derive the URL from settings when the caller hasn't already chosen one,
+# so tests can migrate a throwaway database instead of the real one.
+if not config.get_main_option("sqlalchemy.url", None):
+    config.set_main_option("sqlalchemy.url", build_database_url())
 target_metadata = Base.metadata
 
 
