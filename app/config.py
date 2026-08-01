@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     local_llm_base_url: str = "http://localhost:8080"
     local_model_name: str = "qwen2.5-7b-instruct-q4_k_m"
 
+    # Self-hosted SearXNG for web_search (SPEC.md 5.1) — no account/API key/card,
+    # unlike the originally planned Brave Search API.
+    searxng_base_url: str = "http://localhost:8081"
+
     # Cloud LLMs (escalation only, approval-gated — SPEC.md 3.2)
     anthropic_model: str = "claude-sonnet-5"
     openai_model: str = "gpt-5"
@@ -84,10 +88,6 @@ class Secrets:
     @property
     def openai_api_key(self) -> str | None:
         return _keyring_get("openai_api_key")
-
-    @property
-    def brave_search_api_key(self) -> str | None:
-        return _keyring_get("brave_search_api_key")
 
     @property
     def postgres_password(self) -> str | None:

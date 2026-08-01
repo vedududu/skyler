@@ -20,7 +20,6 @@ OUTPUT_PATH = Path(__file__).resolve().parent.parent / ".env.runtime"
 SECRET_KEYS = [
     "api_key",
     "postgres_password",
-    "brave_search_api_key",
     "anthropic_api_key",
     "openai_api_key",
 ]

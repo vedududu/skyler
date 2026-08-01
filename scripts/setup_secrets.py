@@ -14,10 +14,11 @@ from app.config import KEYRING_SERVICE
 SECRET_KEYS = [
     ("api_key", "Shared bearer API key clients must send (generate a random string)"),
     ("postgres_password", "Postgres password"),
-    ("brave_search_api_key", "Brave Search API key (leave blank to skip web_search)"),
     ("anthropic_api_key", "Anthropic API key (leave blank to skip Claude escalation)"),
     ("openai_api_key", "OpenAI API key (leave blank to skip GPT escalation)"),
 ]
+# web_search runs against a self-hosted SearXNG instance (see docker-compose.yml) —
+# no API key needed, unlike the originally planned Brave Search API.
 
 
 def main() -> None:

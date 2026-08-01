@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -33,12 +33,14 @@ class _FakeAsyncClient:
 
 
 @pytest.fixture(autouse=True)
-def _fake_api_key(monkeypatch):
-    monkeypatch.setattr("app.tools.web_search.get_secrets", lambda: MagicMock(brave_search_api_key="fake-key"))
+def _fake_settings(monkeypatch):
+    monkeypatch.setattr(
+        "app.tools.web_search.get_settings", lambda: MagicMock(searxng_base_url="http://searxng:8080")
+    )
 
 
 async def test_successful_search_returns_results(monkeypatch):
-    payload = {"web": {"results": [{"title": "T", "url": "http://x", "description": "snippet"}]}}
+    payload = {"results": [{"title": "T", "url": "http://x", "content": "snippet"}]}
     client = _FakeAsyncClient([_FakeResponse(200, payload)])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
 
@@ -54,9 +56,9 @@ async def test_missing_query_is_a_validation_error_not_a_crash(monkeypatch):
     assert result["error"] == "invalid_tool_call"
 
 
-async def test_rate_limit_retries_then_returns_error_observation(monkeypatch):
-    # 3 attempts, all 429 -> exhausted retries -> error observation, not an exception
-    client = _FakeAsyncClient([_FakeResponse(429), _FakeResponse(429), _FakeResponse(429)])
+async def test_server_error_retries_then_returns_error_observation(monkeypatch):
+    # 3 attempts, all 500 -> exhausted retries -> error observation, not an exception
+    client = _FakeAsyncClient([_FakeResponse(500), _FakeResponse(500), _FakeResponse(500)])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
 
     tool = WebSearchTool()
@@ -65,7 +67,7 @@ async def test_rate_limit_retries_then_returns_error_observation(monkeypatch):
     assert result["error"] == "web_search_unavailable"
 
 
-async def test_bad_api_key_does_not_retry(monkeypatch):
+async def test_misconfiguration_does_not_retry(monkeypatch):
     calls = {"count": 0}
 
     class _CountingClient(_FakeAsyncClient):
@@ -73,11 +75,11 @@ async def test_bad_api_key_does_not_retry(monkeypatch):
             calls["count"] += 1
             return await super().get(*args, **kwargs)
 
-    client = _CountingClient([_FakeResponse(401)])
+    client = _CountingClient([_FakeResponse(404)])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client)
 
     tool = WebSearchTool()
     result = await tool.execute({"query": "test"})
 
     assert result["error"] == "web_search_unavailable"
-    assert calls["count"] == 1  # non-429 4xx is not transient, no retry
+    assert calls["count"] == 1  # a 4xx here means misconfiguration, not transient, no retry

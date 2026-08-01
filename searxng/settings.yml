@@ -1,0 +1,15 @@
+# Minimal SearXNG config for Skyler's web_search tool (SPEC.md 5.1).
+# Self-hosted, no account/API key/card needed — this replaces the originally
+# planned Brave Search API, which requires a card on file even for its free
+# tier. JSON output format is off by default in SearXNG; it must be enabled
+# explicitly for the tool to call it programmatically.
+use_default_settings: true
+
+server:
+  secret_key: "c7528c72364ec91e31543419411529477f3dcbe75240d83f4f2bdad079b52985"
+  limiter: false  # single local user, no need for SearXNG's own rate limiting
+
+search:
+  formats:
+    - html
+    - json

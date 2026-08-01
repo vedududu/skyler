@@ -44,7 +44,7 @@ Skyler is a single-user, locally-hosted autonomous agent that plans and executes
                                   ┌────────▼┐ ┌▼───▼────────┐
                                   │ web_    │ │ code_        │
                                   │ search  │ │ execution    │
-                                  │ (Brave) │ │ (Docker sbx) │
+                                  │(SearXNG)│ │ (Docker sbx) │
                                   └─────────┘ └──────────────┘
 ```
 
@@ -130,7 +130,7 @@ All tools are defined once in a canonical JSON Schema form, translated per-backe
   }
 }
 ```
-- **Backend:** Brave Search API.
+- **Backend:** self-hosted SearXNG (switched from the originally planned Brave Search API, which requires a card on file even for its free tier — SearXNG needs no account, API key, or card, just a local container).
 - **Result shape:** list of `{title, url, snippet, published_date?}`.
 - **Failure modes:** network timeout, rate limit (429), no results. See §6.1 for retry policy. On exhausted retries, returns an observation: `{"error": "web_search_unavailable", "detail": "..."}` rather than raising — the agent reasons about it like any other observation.
 - **Offline mode:** tool is not registered at all when `offline=true`; if the model attempts to call it anyway (grammar shouldn't allow this, but as defense-in-depth) the dispatcher returns an immediate `tool_unavailable_offline` error observation without attempting network I/O.
@@ -290,6 +290,7 @@ services:
   fastapi-app     # Skyler orchestrator + API
   llama-server    # llama.cpp server hosting Qwen2.5-7B-Instruct Q4_K_M
   postgres        # postgres + pgvector extension
+  searxng         # self-hosted metasearch backing the web_search tool
   # code-exec sandbox containers are spawned on-demand by fastapi-app via the Docker socket,
   # not a long-running compose service
 ```
@@ -297,7 +298,7 @@ services:
 The **voice daemon runs natively on the host**, outside Docker — it needs direct access to the machine's microphone and speaker, which containerizing would complicate for no benefit on a single-machine deployment. It connects to `fastapi-app` over the same LAN WebSocket/REST interface as any other client.
 
 - `fastapi-app` needs access to the host's Docker socket (mounted) to spawn ephemeral sandbox containers for `code_execution`.
-- **Secrets:** Anthropic/OpenAI/Brave API keys, the Postgres credential, and the shared API key used by the voice daemon are stored in the OS keyring (via the `keyring` Python library) rather than a plaintext `.env` — read at startup, never logged, never written to the trace tables.
+- **Secrets:** Anthropic/OpenAI API keys, the Postgres credential, and the shared API key used by the voice daemon are stored in the OS keyring (via the `keyring` Python library) rather than a plaintext `.env` — read at startup, never logged, never written to the trace tables.
 - Given the CPU-only host, resource allocation matters: `llama-server` should get the bulk of available CPU cores; Postgres and FastAPI are lightweight by comparison, and the voice daemon's wake-word model is deliberately tiny (§12.1) to leave headroom for `llama-server`. Compose resource limits should reflect this (e.g. explicit `cpus:` allocation favoring the LLM container).
 
 ---

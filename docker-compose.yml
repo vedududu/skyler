@@ -37,6 +37,18 @@ services:
           # Postgres and FastAPI are comparatively lightweight.
           cpus: "3.0"
 
+  # Self-hosted metasearch for the web_search tool (SPEC.md 5.1) — no account,
+  # API key, or card needed, unlike the originally planned Brave Search API.
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      SEARXNG_BASE_URL: http://localhost:8081/
+    ports:
+      - "127.0.0.1:8081:8080"
+
   fastapi-app:
     build: .
     restart: unless-stopped
@@ -44,6 +56,8 @@ services:
       postgres:
         condition: service_healthy
       llama-server:
+        condition: service_started
+      searxng:
         condition: service_started
     env_file:
       - .env.runtime  # SKYLER_SECRET_* bridged from the host OS keyring; see scripts/run.*
@@ -53,6 +67,7 @@ services:
       SKYLER_POSTGRES_DB: skyler
       SKYLER_POSTGRES_USER: skyler
       SKYLER_LOCAL_LLM_BASE_URL: http://llama-server:8080
+      SKYLER_SEARXNG_BASE_URL: http://searxng:8080
       SKYLER_HOST: 0.0.0.0
       SKYLER_PORT: "8000"
     volumes:
