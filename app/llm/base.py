@@ -51,3 +51,16 @@ class LLMBackend:
         self, messages: list[ChatMessage], tool_schemas: list[dict[str, Any]]
     ) -> LLMResponse:
         raise NotImplementedError
+
+    async def complete_json(
+        self, messages: list[ChatMessage], schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Usage]:
+        """A one-off structured completion shaped by the caller's own schema,
+        outside the ReAct thought/action envelope.
+
+        `step()` constrains every response to that envelope, which is right
+        during the loop but makes it impossible to ask the model for any other
+        JSON shape — the end-of-task memory extraction (SPEC.md 4) needs
+        `{episode_summary, facts}`, which `step()` can never produce.
+        """
+        raise NotImplementedError

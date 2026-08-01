@@ -12,7 +12,10 @@ _BASE_INSTRUCTIONS = (
     "the exact same arguments; if it didn't work once, it won't work again unchanged. "
     "code_execution only returns what your code explicitly prints to stdout — a bare "
     "expression like `result` produces no output on its own, so always use print(...) "
-    "to see a value."
+    "to see a value. "
+    "Every code_execution call runs in a brand-new sandbox with nothing carried over: "
+    "variables, files, and imports from an earlier call do not exist. Each snippet must "
+    "be self-contained and print what you need to know."
 )
 
 _OFFLINE_NOTE = (
@@ -47,9 +50,31 @@ def build_voice_summary_prompt(result: str) -> str:
 _MEMORY_EXTRACTION_INSTRUCTIONS = (
     "Summarize this completed task in 1-2 sentences (for episodic memory), and list any "
     "durable facts about the user or domain worth remembering long-term (for semantic "
-    "memory). Respond as JSON: {\"episode_summary\": str, \"facts\": [str, ...]}. If there "
-    "are no durable facts worth keeping, use an empty list."
+    "memory). A durable fact is something still true and useful in a *later, unrelated* "
+    "task — a preference, a setting, a stable detail about the user or their environment. "
+    "One-off results of this particular task are not durable facts. If there are none, "
+    "return an empty list."
 )
+
+# Shapes the response directly (see LLMBackend.complete_json) rather than only
+# asking for JSON in prose: the local model answers under a constrained decoder,
+# so the schema is what actually guarantees these fields come back.
+MEMORY_EXTRACTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "episode_summary": {
+            "type": "string",
+            "description": "1-2 sentence summary of what this task did and how it turned out",
+        },
+        "facts": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Durable facts worth recalling in future unrelated tasks; empty if none",
+        },
+    },
+    "required": ["episode_summary", "facts"],
+    "additionalProperties": False,
+}
 
 
 def build_memory_extraction_prompt(goal: str, result: str) -> str:

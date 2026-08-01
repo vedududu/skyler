@@ -22,15 +22,34 @@ class LocalLLMBackend(LLMBackend):
     async def step(
         self, messages: list[ChatMessage], tool_schemas: list[dict[str, Any]]
     ) -> LLMResponse:
-        settings = get_settings()
         envelope_schema = build_action_envelope_schema(tool_schemas)
+        body = await self._post(messages, envelope_schema, schema_name="react_action")
 
+        content = body["choices"][0]["message"]["content"]
+        parsed = json.loads(content)  # grammar-constrained: guaranteed valid JSON matching the schema
+
+        usage = body.get("usage", {})
+        return _to_llm_response(parsed, usage, provider=self.provider)
+
+    async def complete_json(
+        self, messages: list[ChatMessage], schema: dict[str, Any]
+    ) -> tuple[dict[str, Any], Usage]:
+        body = await self._post(messages, schema, schema_name="structured_output")
+
+        parsed = json.loads(body["choices"][0]["message"]["content"])
+        usage = body.get("usage", {})
+        return parsed, Usage(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+
+    async def _post(
+        self, messages: list[ChatMessage], schema: dict[str, Any], *, schema_name: str
+    ) -> dict[str, Any]:
+        settings = get_settings()
         payload = {
             "model": settings.local_model_name,
             "messages": [{"role": m.role, "content": m.content} for m in messages],
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {"name": "react_action", "schema": envelope_schema, "strict": True},
+                "json_schema": {"name": schema_name, "schema": schema, "strict": True},
             },
         }
 
@@ -48,12 +67,7 @@ class LocalLLMBackend(LLMBackend):
             raise ToolDispatchError(f"local LLM server error ({response.status_code})")
         response.raise_for_status()
 
-        body = response.json()
-        content = body["choices"][0]["message"]["content"]
-        parsed = json.loads(content)  # grammar-constrained: guaranteed valid JSON matching the schema
-
-        usage = body.get("usage", {})
-        return _to_llm_response(parsed, usage, provider=self.provider)
+        return response.json()
 
 
 def _to_llm_response(parsed: dict[str, Any], usage: dict[str, Any], *, provider: str) -> LLMResponse:

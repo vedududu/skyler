@@ -37,6 +37,7 @@ from app.orchestrator.events import (
 )
 from app.orchestrator.loop_safety import RepeatedActionDetector
 from app.orchestrator.prompts import (
+    MEMORY_EXTRACTION_SCHEMA,
     build_memory_extraction_prompt,
     build_system_prompt,
     build_voice_summary_prompt,
@@ -294,22 +295,28 @@ class TaskRunner:
         return response.final_answer or response.thought or result
 
     async def _write_memories(self, session: AsyncSession, goal: str, result: str) -> None:
+        """Extraction runs against the local model regardless of who finished the
+        task: it's a cheap summarization job, and billing an escalated cloud call
+        for it would spend budget outside the approval the user actually gave.
+        """
         messages = [ChatMessage(role="user", content=build_memory_extraction_prompt(goal, result))]
-        response = await self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas=[])
-        raw = response.final_answer or "{}"
-        fallback = {"episode_summary": f"{goal} -> {result[:200]}", "facts": []}
+        parsed: dict = {}
         try:
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                parsed = fallback
-        except json.JSONDecodeError:
-            parsed = fallback
+            parsed, _usage = await self._llm_router.backend_for(PROVIDER_LOCAL).complete_json(
+                messages, MEMORY_EXTRACTION_SCHEMA
+            )
+        except (ToolDispatchError, json.JSONDecodeError, KeyError, NotImplementedError):
+            # Never fail the task over memory extraction — it runs after the user
+            # already has their answer. But log it: this silently degrading to
+            # "no facts, ever" is exactly how semantic memory stayed empty
+            # across every task before, with nothing in the logs to show for it.
+            logger.warning("Memory extraction failed for task %s; storing fallback summary", self._task_id, exc_info=True)
+
+        summary = parsed.get("episode_summary") or f"{goal} -> {result[:200]}"
+        facts = [f.strip() for f in parsed.get("facts", []) if isinstance(f, str) and f.strip()]
 
         await self._memory.write_task_memories(
-            session,
-            task_id=self._task_id,
-            episode_summary=parsed.get("episode_summary", f"{goal} -> {result[:200]}"),
-            new_facts=parsed.get("facts", []),
+            session, task_id=self._task_id, episode_summary=summary, new_facts=facts
         )
 
     async def _persist_step(

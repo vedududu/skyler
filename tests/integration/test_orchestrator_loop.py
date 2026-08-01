@@ -16,16 +16,21 @@ from app.llm.base import ChatMessage, LLMResponse, ToolCall, Usage
 from app.memory.manager import MemoryContext
 from app.orchestrator.events import ApprovalNeededEvent, TaskCompleteEvent, TaskFailedEvent
 from app.orchestrator.runner import TaskRunner
+from app.tools.base import ToolDispatchError
 
 
 class FakeBackend:
-    def __init__(self, responses: list[LLMResponse]):
+    def __init__(self, responses: list[LLMResponse], extraction: dict | None = None):
         self._responses = list(responses)
+        self._extraction = extraction if extraction is not None else {"episode_summary": "did a thing", "facts": []}
 
     async def step(self, messages, tool_schemas):
         if len(self._responses) > 1:
             return self._responses.pop(0)
         return self._responses[0]  # keep returning the last one if exhausted
+
+    async def complete_json(self, messages, schema):
+        return self._extraction, Usage(10, 10)
 
 
 class FakeLLMRouter:
@@ -54,11 +59,14 @@ class FakeToolRegistry:
 
 
 class FakeMemoryManager:
+    def __init__(self):
+        self.written: list[tuple[str, list[str]]] = []
+
     async def retrieve_context(self, session, query, top_k_facts=5, top_k_episodes=3):
         return MemoryContext(semantic_facts=[], episode_summaries=[])
 
     async def write_task_memories(self, session, task_id, episode_summary, new_facts):
-        pass
+        self.written.append((episode_summary, new_facts))
 
 
 class FakeBudgetTracker:
@@ -107,6 +115,47 @@ async def test_completes_with_final_answer(session_factory):
     async with session_factory() as session:
         task = await session.get(Task, task_id)
         assert task.status == TaskStatus.success
+
+
+async def test_extracted_facts_reach_semantic_memory(session_factory):
+    """Regression: memory extraction used to go through step(), which forces the
+    ReAct thought/action envelope, so the {episode_summary, facts} shape could
+    never come back — every task silently stored zero facts and a crude
+    "goal -> result" summary instead."""
+    task_id = await _make_task(session_factory)
+    extraction = {"episode_summary": "Computed a sum of primes.", "facts": ["The user works in Python."]}
+    memory = FakeMemoryManager()
+    runner = TaskRunner(
+        task_id, session_factory,
+        FakeLLMRouter(FakeBackend([_final_answer_response("76127")], extraction=extraction)),
+        FakeToolRegistry(), memory, FakeBudgetTracker(),
+    )
+
+    [event async for event in runner.run()]
+
+    assert memory.written == [("Computed a sum of primes.", ["The user works in Python."])]
+
+
+async def test_memory_extraction_failure_still_completes_the_task(session_factory):
+    """Extraction runs after the user already has their answer, so a failure
+    there must degrade to a fallback summary, never fail the task."""
+    class _FailingExtraction(FakeBackend):
+        async def complete_json(self, messages, schema):
+            raise ToolDispatchError("local LLM unreachable")
+
+    task_id = await _make_task(session_factory)
+    memory = FakeMemoryManager()
+    runner = TaskRunner(
+        task_id, session_factory,
+        FakeLLMRouter(_FailingExtraction([_final_answer_response("42")])),
+        FakeToolRegistry(), memory, FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    assert isinstance(events[-1], TaskCompleteEvent)
+    summary, facts = memory.written[0]
+    assert "test goal" in summary and facts == []
 
 
 async def test_max_steps_exceeded(session_factory):
