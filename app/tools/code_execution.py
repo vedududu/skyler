@@ -15,6 +15,7 @@ from typing import Any
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout
 
 from app.config import get_settings
@@ -93,7 +94,12 @@ class CodeExecutionTool(Tool):
         try:
             result = container.wait(timeout=timeout)
             exit_code = result.get("StatusCode", -1)
-        except (ReadTimeout, APIError):
+        except (ReadTimeout, RequestsConnectionError, APIError):
+            # The transport decides which of these a wait-timeout surfaces as, and
+            # it differs by platform: a Unix socket raises ReadTimeout, but a
+            # Windows named pipe wraps the same timeout in a ConnectionError. Both
+            # mean the container outlived its deadline, and the kill below is
+            # best-effort regardless, so they're handled identically.
             timed_out = True
             try:
                 container.kill()

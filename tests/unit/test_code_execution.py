@@ -2,6 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from docker.errors import APIError
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout
 
 from app.tools.code_execution import CodeExecutionTool
@@ -63,8 +64,16 @@ async def test_nonzero_exit_is_a_normal_result_not_a_dispatch_failure():
     assert "error" not in result  # not treated as a tool-dispatch error
 
 
-async def test_timeout_kills_container_and_reports_timed_out():
-    container = _FakeContainer(raise_on_wait=ReadTimeout("timed out"))
+@pytest.mark.parametrize(
+    "wait_error",
+    # Which exception a wait-timeout surfaces as depends on the transport, and
+    # that differs by platform: Unix socket -> ReadTimeout, Windows named pipe ->
+    # ConnectionError. Testing only the former let a crash on Windows ship.
+    [ReadTimeout("timed out"), RequestsConnectionError("Read timed out.")],
+    ids=["unix-socket", "windows-npipe"],
+)
+async def test_timeout_kills_container_and_reports_timed_out(wait_error):
+    container = _FakeContainer(raise_on_wait=wait_error)
     tool = _tool_with_fake_client(container)
 
     result = await tool.execute({"language": "python", "code": "while True: pass", "timeout_seconds": 1})
