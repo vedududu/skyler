@@ -9,11 +9,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY pyproject.toml ./
+
+# Install third-party dependencies against a stub package first, so this layer is
+# keyed only on pyproject.toml. Copying app/ before this step would invalidate it
+# on every source edit and re-download ~2GB of torch (via sentence-transformers)
+# for a one-line change.
+RUN mkdir -p app && touch app/__init__.py \
+    && pip install --no-cache-dir . \
+    && rm -rf app
+
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps --force-reinstall .
 
 EXPOSE 8000
 

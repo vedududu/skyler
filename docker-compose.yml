@@ -34,8 +34,10 @@ services:
       resources:
         limits:
           # Favor the LLM container for CPU on the modest target hardware (SPEC.md 9) —
-          # Postgres and FastAPI are comparatively lightweight.
-          cpus: "3.0"
+          # Postgres and SearXNG are comparatively lightweight. Kept above the
+          # --threads count above: a limit below it just throttles the threads
+          # against each other and slows inference down.
+          cpus: "5.0"
 
   # Self-hosted metasearch for the web_search tool (SPEC.md 5.1) — no account,
   # API key, or card needed, unlike the originally planned Brave Search API.
@@ -73,13 +75,21 @@ services:
     volumes:
       # Lets the app spawn ephemeral sandbox containers for code_execution (SPEC.md 5.2, 9).
       - /var/run/docker.sock:/var/run/docker.sock
+      # The ~420MB sentence-transformers model for memory embeddings downloads on
+      # first use. Without this volume it lives only in the container layer, so
+      # every rebuild re-downloads it — and the first task of a fresh container
+      # pays several minutes for it before step 1 can even start.
+      - hf_cache:/root/.cache/huggingface
     ports:
       # LAN-accessible per SPEC.md 7.1 (API-key auth is required on every request).
       - "0.0.0.0:8000:8000"
     deploy:
       resources:
         limits:
-          cpus: "0.5"
+          # Not as light as it looks: this container also runs the embedding model
+          # (torch, CPU) for every memory read/write, so half a core throttles
+          # every task's startup and completion.
+          cpus: "2.0"
 
   # Not a long-running service — the code_execution tool spawns ephemeral containers
   # from this image on demand via the Docker socket (SPEC.md 5.2). Build it with:
@@ -91,3 +101,4 @@ services:
 
 volumes:
   postgres_data:
+  hf_cache:
