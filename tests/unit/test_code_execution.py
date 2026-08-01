@@ -1,3 +1,5 @@
+import asyncio
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,15 +35,14 @@ class _FakeContainer:
 
 
 def _tool_with_fake_client(container: _FakeContainer, run_side_effect=None):
-    tool = CodeExecutionTool.__new__(CodeExecutionTool)  # bypass __init__'s real docker.from_env()
     fake_client = MagicMock()
     if run_side_effect:
         fake_client.containers.run.side_effect = run_side_effect
     else:
         fake_client.containers.run.return_value = container
-    tool._client = fake_client
-    tool._init_error = None
-    return tool
+    # Inject rather than bypass __init__: the tool tracks in-flight containers,
+    # and a half-constructed instance would miss that state entirely.
+    return CodeExecutionTool(client=fake_client)
 
 
 async def test_successful_execution_returns_stdout_and_exit_code():
@@ -95,3 +96,47 @@ async def test_invalid_language_is_a_validation_error():
     tool = _tool_with_fake_client(_FakeContainer())
     result = await tool.execute({"language": "ruby", "code": "puts 1"})
     assert result["error"] == "invalid_tool_call"
+
+
+async def test_cancel_running_kills_in_flight_container():
+    """SPEC.md 6.5 — cancelling a task must force-kill a sandbox that is still
+    executing, not wait for the user's code to finish on its own."""
+
+    class _SlowContainer(_FakeContainer):
+        def wait(self, timeout=None):
+            # Block until the test kills us, mimicking long-running code.
+            for _ in range(200):
+                if self.killed:
+                    break
+                time.sleep(0.01)
+            return {"StatusCode": 137 if self.killed else 0}
+
+    container = _SlowContainer()
+    tool = _tool_with_fake_client(container)
+
+    execution = asyncio.create_task(tool.execute({"language": "python", "code": "while True: pass"}))
+    await asyncio.sleep(0.1)  # let it reach container.wait()
+    tool.cancel_running()
+    result = await execution
+
+    assert container.killed, "in-flight container was not killed on cancel"
+    assert container.removed
+    assert "error" not in result
+
+
+async def test_cancel_running_is_safe_when_nothing_is_executing():
+    tool = _tool_with_fake_client(_FakeContainer())
+    tool.cancel_running()  # must not raise
+
+
+async def test_finished_container_is_no_longer_cancellable():
+    """Bookkeeping check: a completed execution must drop out of the in-flight
+    set, or a later cancel would try to kill an already-removed container."""
+    container = _FakeContainer(exit_code=0, stdout=b"done\n")
+    tool = _tool_with_fake_client(container)
+
+    await tool.execute({"language": "python", "code": "print('done')"})
+    container.killed = False
+    tool.cancel_running()
+
+    assert not container.killed

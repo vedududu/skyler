@@ -5,6 +5,7 @@ real Task/TaskStep/Escalation persistence is exactly what's under test.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -23,8 +24,10 @@ class FakeBackend:
     def __init__(self, responses: list[LLMResponse], extraction: dict | None = None):
         self._responses = list(responses)
         self._extraction = extraction if extraction is not None else {"episode_summary": "did a thing", "facts": []}
+        self.message_counts: list[int] = []  # len(messages) seen on each step() call
 
     async def step(self, messages, tool_schemas):
+        self.message_counts.append(len(messages))
         if len(self._responses) > 1:
             return self._responses.pop(0)
         return self._responses[0]  # keep returning the last one if exhausted
@@ -51,11 +54,20 @@ class FakeLLMRouter:
 
 
 class FakeToolRegistry:
+    def __init__(self, dispatch_delay: float = 0.0):
+        self._dispatch_delay = dispatch_delay
+        self.cancel_calls = 0
+
     def schemas_for_task(self, *, offline):
         return []
 
     async def dispatch(self, name, args, *, offline):
+        if self._dispatch_delay:
+            await asyncio.sleep(self._dispatch_delay)
         return {"ok": True}
+
+    def cancel_running(self):
+        self.cancel_calls += 1
 
 
 class FakeMemoryManager:
@@ -89,6 +101,10 @@ def _final_answer_response(answer: str) -> LLMResponse:
     return LLMResponse(thought="done", tool_call=None, final_answer=answer, usage=Usage(10, 10), provider="local")
 
 
+async def _collect(runner) -> list:
+    return [event async for event in runner.run()]
+
+
 def _tool_call_response(name: str, args: dict) -> LLMResponse:
     return LLMResponse(
         thought="working",
@@ -115,6 +131,36 @@ async def test_completes_with_final_answer(session_factory):
     async with session_factory() as session:
         task = await session.get(Task, task_id)
         assert task.status == TaskStatus.success
+
+
+async def test_prompt_context_is_capped_not_unbounded(session_factory, monkeypatch):
+    """Every step used to be replayed into the prompt forever, so prompt size —
+    and per-token cost, since attention scales with context length — grew
+    without bound across a long task. Measured live: 15.4 tok/s at 197 prompt
+    tokens down to 11.3 tok/s at 553. max_context_steps bounds it."""
+    monkeypatch.setattr(get_settings(), "max_context_steps", 3)
+    # Distinct results per call so the loop-safety "same tool, unchanging
+    # observation" detector (correctly) doesn't read this as a stuck loop —
+    # FakeToolRegistry otherwise returns one constant observation forever.
+    monkeypatch.setattr(get_settings(), "repeated_action_threshold", 100)
+
+    task_id = await _make_task(session_factory, max_steps=10)
+    responses = [_tool_call_response("web_search", {"query": f"q{i}"}) for i in range(8)]
+    responses.append(_final_answer_response("done"))
+    backend = FakeBackend(responses)
+    runner = TaskRunner(
+        task_id, session_factory,
+        FakeLLMRouter(backend),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    [event async for event in runner.run()]
+
+    # Message count must climb while still within the window, then plateau —
+    # not keep growing one step at a time all the way to the final call.
+    counts = backend.message_counts
+    assert counts[0] < counts[-1], f"expected some early growth, got {counts}"
+    assert counts[-1] == counts[-2] == counts[-3], f"prompt kept growing unbounded: {counts}"
 
 
 async def test_extracted_facts_reach_semantic_memory(session_factory):
@@ -192,6 +238,53 @@ async def test_cancellation_stops_the_loop(session_factory):
 
     assert isinstance(collected[-1], TaskFailedEvent)
     assert collected[-1].reason == "cancelled"
+
+
+async def test_cancel_interrupts_an_in_flight_tool_call(session_factory):
+    """SPEC.md 6.5 — cancel is accepted mid-tool-execution. Checking a flag only
+    between steps means a cancel waits out the current LLM call plus tool call,
+    which on CPU inference is tens of seconds of ignoring the user."""
+    task_id = await _make_task(session_factory)
+    tools = FakeToolRegistry(dispatch_delay=30.0)  # would hang the step if not interrupted
+    runner = TaskRunner(
+        task_id, session_factory,
+        FakeLLMRouter(FakeBackend([_tool_call_response("code_execution", {"language": "python", "code": "x"})])),
+        tools, FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    async def cancel_soon():
+        await asyncio.sleep(0.2)
+        runner.cancel()
+
+    asyncio.create_task(cancel_soon())
+    events = await asyncio.wait_for(
+        _collect(runner), timeout=10.0  # must finish well before the 30s dispatch
+    )
+
+    assert isinstance(events[-1], TaskFailedEvent)
+    assert events[-1].reason == "cancelled"
+    assert tools.cancel_calls == 1, "cancel did not reach the tools to kill in-flight work"
+
+
+async def test_cancel_marks_the_task_cancelled_in_the_database(session_factory):
+    task_id = await _make_task(session_factory)
+    tools = FakeToolRegistry(dispatch_delay=30.0)
+    runner = TaskRunner(
+        task_id, session_factory,
+        FakeLLMRouter(FakeBackend([_tool_call_response("code_execution", {"language": "python", "code": "x"})])),
+        tools, FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    async def cancel_soon():
+        await asyncio.sleep(0.2)
+        runner.cancel()
+
+    asyncio.create_task(cancel_soon())
+    await asyncio.wait_for(_collect(runner), timeout=10.0)
+
+    async with session_factory() as session:
+        task = await session.get(Task, task_id)
+        assert task.status == TaskStatus.cancelled
 
 
 async def test_stuck_loop_escalates_and_approval_switches_provider(session_factory, monkeypatch):

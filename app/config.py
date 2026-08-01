@@ -50,6 +50,16 @@ class Settings(BaseSettings):
     repeated_action_threshold: int = 5
     approval_timeout_seconds: int = 900  # 15 min, per SPEC.md 3.2
 
+    # How many recent steps get replayed into the LLM prompt. Every step is
+    # still persisted in full to task_steps (that's working memory / crash
+    # resumability, SPEC.md 4) — this only bounds what's re-sent to the model
+    # each turn. Left unbounded, prompt size grows with every step, and a
+    # transformer's per-token cost grows with context length, so late steps in
+    # a long task get progressively slower for no benefit: the repeated-action
+    # detector tracks its own state independent of the prompt, so it still
+    # catches loops even when their earlier occurrences have scrolled out.
+    max_context_steps: int = 8
+
     # Budget caps (USD)
     daily_budget_usd: float = 5.0
     monthly_budget_usd: float = 50.0

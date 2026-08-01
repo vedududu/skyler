@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 SessionFactory = Callable[[], AsyncSession]
 
 
+class _TaskCancelled(Exception):
+    """Raised internally when cancel() fires while awaiting an LLM or tool call."""
+
+
 class TaskRunner:
     def __init__(
         self,
@@ -67,14 +71,44 @@ class TaskRunner:
         self._budget = budget_tracker
 
         self._cancelled = False
+        self._cancel_event = asyncio.Event()
         self._approval_future: asyncio.Future[tuple[bool, str | None]] | None = None
         self._escalation_result: LLMResponse | None = None
 
     def cancel(self) -> None:
-        """SPEC.md 6.5 — accepted at any point, including while awaiting approval."""
+        """SPEC.md 6.5 — accepted at any point, including mid-tool-execution.
+
+        Checking a flag between steps isn't enough: one step here is an LLM call
+        plus a tool call, which on CPU inference is tens of seconds. A cancel
+        that only takes effect at the next step boundary leaves the user talking
+        to something that keeps working long after they told it to stop.
+        """
         self._cancelled = True
+        self._cancel_event.set()
         if self._approval_future is not None and not self._approval_future.done():
             self._approval_future.cancel()
+        # Kill any sandbox container still running; nothing else reaps it.
+        cancel_tools = getattr(self._tools, "cancel_running", None)
+        if cancel_tools is not None:
+            cancel_tools()
+
+    async def _interruptible(self, coro):
+        """Await `coro`, abandoning it the moment cancel() fires.
+
+        The abandoned awaitable is cancelled rather than left running, so a
+        cancelled task stops consuming the LLM server and Docker immediately.
+        """
+        work = asyncio.ensure_future(coro)
+        waiter = asyncio.ensure_future(self._cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait({work, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                return work.result()
+            raise _TaskCancelled
+        finally:
+            for pending in (work, waiter):
+                if not pending.done():
+                    pending.cancel()
 
     def submit_approval(self, approved: bool, provider: str | None = None) -> None:
         if self._approval_future is not None and not self._approval_future.done():
@@ -113,9 +147,17 @@ class TaskRunner:
 
             memory_context = await self._memory.retrieve_context(session, task.goal)
             system_prompt = build_system_prompt(task.goal, memory_context, offline=task.offline)
-            messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
-            for step in existing_steps:
-                messages.extend(_replay_step_messages(step))
+
+            # One block of messages per step, replayed (crash resume) or live.
+            # The prompt actually sent to the model is rebuilt from only the
+            # last max_context_steps blocks each turn (see _bounded_messages) —
+            # kept separate from this full list so a long task's prompt size
+            # stays flat instead of growing every step. The full trace still
+            # lives in task_steps regardless, so resumability is unaffected by
+            # what the model currently sees.
+            step_blocks: list[list[ChatMessage]] = [
+                block for step in existing_steps if (block := _replay_step_messages(step))
+            ]
 
             goal, offline, source = task.goal, task.offline, task.source
             task.status = TaskStatus.running
@@ -126,9 +168,8 @@ class TaskRunner:
 
         while True:
             if self._cancelled:
-                async with self._session_factory() as session:
-                    await self._mark_task(session, TaskStatus.cancelled, failure_reason=FailureReason.cancelled)
-                yield TaskFailedEvent(reason="cancelled", detail="Task cancelled by user")
+                async for event in self._finish_cancelled():
+                    yield event
                 return
 
             if step_number > max_steps:
@@ -137,8 +178,15 @@ class TaskRunner:
                 yield TaskFailedEvent(reason="max_steps_exceeded", detail=f"Exceeded {max_steps} steps")
                 return
 
+            messages = _bounded_messages(system_prompt, step_blocks, settings.max_context_steps)
             try:
-                response = await self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas)
+                response = await self._interruptible(
+                    self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas)
+                )
+            except _TaskCancelled:
+                async for event in self._finish_cancelled():
+                    yield event
+                return
             except ToolDispatchError as exc:
                 async with self._session_factory() as session:
                     await self._mark_task(session, TaskStatus.failed, failure_reason=FailureReason.error)
@@ -158,7 +206,7 @@ class TaskRunner:
                     session_factory=self._session_factory,
                     step_number=step_number,
                     tool_call=tool_call,
-                    messages=messages,
+                    messages=_bounded_messages(system_prompt, step_blocks, settings.max_context_steps),
                     tool_schemas=tool_schemas,
                 ):
                     yield event
@@ -174,14 +222,23 @@ class TaskRunner:
                     tool_call = response.tool_call
                     assert tool_call is not None
 
-            observation = await self._tools.dispatch(tool_call.name, tool_call.arguments, offline=offline)
-            detector.record(tool_call.name, tool_call.arguments)
+            try:
+                observation = await self._interruptible(
+                    self._tools.dispatch(tool_call.name, tool_call.arguments, offline=offline)
+                )
+            except _TaskCancelled:
+                async for event in self._finish_cancelled():
+                    yield event
+                return
+            detector.record(tool_call.name, tool_call.arguments, observation)
 
             async with self._session_factory() as session:
                 await self._persist_step(session, step_number, response, tool_call, observation)
 
-            messages.append(ChatMessage(role="assistant", content=_format_action(tool_call)))
-            messages.append(ChatMessage(role="tool", content=json.dumps(observation), name=tool_call.name))
+            step_blocks.append([
+                ChatMessage(role="assistant", content=_format_action(tool_call)),
+                ChatMessage(role="tool", content=json.dumps(observation), name=tool_call.name),
+            ])
 
             yield StepEvent(
                 step_number=step_number,
@@ -276,6 +333,13 @@ class TaskRunner:
 
         self._escalation_result = cloud_response
 
+    async def _finish_cancelled(self) -> AsyncIterator[Event]:
+        """Partial trace is already persisted step-by-step, so cancelling just
+        marks the task — nothing is discarded (SPEC.md 6.5)."""
+        async with self._session_factory() as session:
+            await self._mark_task(session, TaskStatus.cancelled, failure_reason=FailureReason.cancelled)
+        yield TaskFailedEvent(reason="cancelled", detail="Task cancelled by user")
+
     async def _complete_task(
         self, goal: str, offline: bool, source: TaskSource, result: str
     ) -> AsyncIterator[Event]:
@@ -357,6 +421,29 @@ class TaskRunner:
         task.voice_summary = voice_summary
         task.completed_at = datetime.now(UTC)
         await session.commit()
+
+
+def _bounded_messages(
+    system_prompt: str, step_blocks: list[list[ChatMessage]], max_context_steps: int
+) -> list[ChatMessage]:
+    """The prompt actually sent this turn: system prompt + only the most recent
+    step_blocks. Rebuilt fresh every call rather than mutating a persistent
+    list, so prompt size — and per-token inference cost, since attention scales
+    with context length — stays flat across a long task instead of climbing
+    every step. Measured live before this existed: 15.4 tok/s at 197 prompt
+    tokens, down to 11.3 tok/s at 553.
+    """
+    messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
+    omitted = max(0, len(step_blocks) - max_context_steps)
+    if omitted:
+        messages.append(ChatMessage(
+            role="system",
+            content=f"({omitted} earlier step(s) omitted from context to save time; "
+                     "they are not lost, just not shown here.)",
+        ))
+    for block in step_blocks[omitted:]:
+        messages.extend(block)
+    return messages
 
 
 def _format_action(tool_call: ToolCall) -> str:

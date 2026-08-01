@@ -25,6 +25,15 @@ class ToolRegistry:
     def schemas_for_task(self, *, offline: bool) -> list[dict[str, Any]]:
         return schemas_for_task(offline=offline)
 
+    def cancel_running(self) -> None:
+        """Ask every tool holding in-flight work to abandon it (SPEC.md 6.5).
+        Only code_execution has anything to cancel today; the rest are short
+        network or database calls that finish on their own."""
+        for tool in self._tools.values():
+            cancel = getattr(tool, "cancel_running", None)
+            if cancel is not None:
+                cancel()
+
     async def dispatch(self, name: str, args: dict[str, Any], *, offline: bool) -> dict[str, Any]:
         if offline and name == "web_search":
             # Defense-in-depth: grammar/schema shouldn't offer this tool at all when

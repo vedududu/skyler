@@ -27,7 +27,7 @@ services:
       -m /models/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf
       --host 0.0.0.0 --port 8080
       --ctx-size 8192
-      --threads ${LLAMA_THREADS:-4}
+      --threads ${LLAMA_THREADS:-7}
     ports:
       - "127.0.0.1:8080:8080"
     deploy:
@@ -36,8 +36,10 @@ services:
           # Favor the LLM container for CPU on the modest target hardware (SPEC.md 9) —
           # Postgres and SearXNG are comparatively lightweight. Kept above the
           # --threads count above: a limit below it just throttles the threads
-          # against each other and slows inference down.
-          cpus: "5.0"
+          # against each other and slows inference down. On a 12-core host this
+          # leaves fastapi-app's 2 cores plus ~3 for Postgres/SearXNG/the
+          # ephemeral sandbox containers.
+          cpus: "7.0"
 
   # Self-hosted metasearch for the web_search tool (SPEC.md 5.1) — no account,
   # API key, or card needed, unlike the originally planned Brave Search API.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import shlex
+import threading
 import uuid
 from typing import Any
 
@@ -34,15 +35,36 @@ class CodeExecutionTool(Tool):
     name = "code_execution"
     schema = CODE_EXECUTION_SCHEMA
 
-    def __init__(self) -> None:
-        self._client: docker.DockerClient | None
-        self._init_error: Exception | None
+    def __init__(self, client: "docker.DockerClient | None" = None) -> None:
+        # Containers currently executing, so a cancel can reach in and kill them
+        # (SPEC.md 6.5). Guarded by a lock because _run_sync runs on a worker
+        # thread while cancel_running() is called from the event loop.
+        self._running: set[Any] = set()
+        self._running_lock = threading.Lock()
+
+        # An injected client lets tests exercise the real __init__ instead of
+        # bypassing it, so adding state here can't silently break them.
+        self._client: docker.DockerClient | None = client
+        self._init_error: Exception | None = None
+        if client is not None:
+            return
         try:
             self._client = docker.from_env()
-            self._init_error = None
         except DockerException as exc:
             self._client = None
             self._init_error = exc
+
+    def cancel_running(self) -> None:
+        """SPEC.md 6.5 — force-kill any in-flight sandbox container immediately,
+        rather than letting a cancelled task keep burning CPU until its code
+        finishes on its own."""
+        with self._running_lock:
+            containers = list(self._running)
+        for container in containers:
+            try:
+                container.kill()
+            except (APIError, DockerException):
+                pass  # already exited, or the daemon is gone — nothing to kill
 
     async def _run(self, args: dict[str, Any]) -> dict[str, Any]:
         if self._client is None:
@@ -89,6 +111,9 @@ class CodeExecutionTool(Tool):
         except APIError as exc:
             raise ToolDispatchError(f"Docker run failed: {exc}") from exc
 
+        with self._running_lock:
+            self._running.add(container)
+
         timed_out = False
         exit_code = -1
         try:
@@ -112,6 +137,8 @@ class CodeExecutionTool(Tool):
         except APIError:
             stdout, stderr = "", ""
         finally:
+            with self._running_lock:
+                self._running.discard(container)
             try:
                 container.remove(force=True)
             except APIError:
