@@ -21,6 +21,10 @@ RUN mkdir -p app && touch app/__init__.py \
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
+# Serves GET /viewer. Without this the route raises FileNotFoundError at
+# request time rather than failing at build, so the page 500s in Docker while
+# working fine when run natively.
+COPY static ./static
 
 RUN pip install --no-cache-dir --no-deps --force-reinstall .
 
