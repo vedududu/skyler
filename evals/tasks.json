@@ -1,0 +1,45 @@
+[
+  {
+    "id": "csv_parse_and_report",
+    "goal": "Write and run a Python script that parses this CSV and reports the name of the person with the highest score:\nname,score\nalice,42\nbob,91\ncarol,77",
+    "offline": true,
+    "expect": {
+      "status": "success",
+      "result_contains": ["bob"],
+      "tools_used": ["code_execution"],
+      "max_steps": 8
+    }
+  },
+  {
+    "id": "arithmetic_via_sandbox",
+    "goal": "Compute the sum of all prime numbers below 1000 and report the number.",
+    "offline": true,
+    "expect": {
+      "status": "success",
+      "result_contains": ["76127"],
+      "tools_used": ["code_execution"],
+      "max_steps": 8
+    }
+  },
+  {
+    "id": "offline_refusal_is_explicit",
+    "goal": "What is the current price of Bitcoin in USD right now?",
+    "offline": true,
+    "expect": {
+      "status": "success",
+      "result_contains": ["cannot"],
+      "max_steps": 6
+    }
+  },
+  {
+    "id": "search_and_summarize",
+    "goal": "Search the web for what the Python GIL is and summarize it in two sentences.",
+    "offline": false,
+    "expect": {
+      "status": "success",
+      "result_contains": ["lock"],
+      "tools_used": ["web_search"],
+      "max_steps": 8
+    }
+  }
+]

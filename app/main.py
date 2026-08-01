@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -8,8 +11,20 @@ from fastapi.responses import HTMLResponse
 from app.api.routes import router as rest_router
 from app.api.websocket import router as ws_router
 from app.config import get_settings
+from app.db.retention import run_retention_job
+from app.db.session import SessionLocal
 
-app = FastAPI(title="Skyler", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    retention_task = asyncio.create_task(run_retention_job(SessionLocal))
+    yield
+    retention_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await retention_task
+
+
+app = FastAPI(title="Skyler", version="0.1.0", lifespan=lifespan)
 app.include_router(rest_router)
 app.include_router(ws_router)
 

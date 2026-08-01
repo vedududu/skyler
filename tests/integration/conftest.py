@@ -20,13 +20,15 @@ from app.db.models import Base
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
-pytestmark = pytest.mark.skipif(
-    not TEST_DATABASE_URL, reason="set TEST_DATABASE_URL to run integration tests against a real Postgres+pgvector"
-)
-
 
 @pytest.fixture
 async def session_factory():
+    # The skip lives in the fixture, not a module-level `pytestmark`: pytest only
+    # honours `pytestmark` in test modules, so in a conftest it silently does
+    # nothing and every test errors on a None database URL instead of skipping.
+    if not TEST_DATABASE_URL:
+        pytest.skip("set TEST_DATABASE_URL to run integration tests against a real Postgres+pgvector")
+
     engine = create_async_engine(TEST_DATABASE_URL)
     async with engine.begin() as conn:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
