@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     # Trace retention
     trace_retention_days: int = 90
 
+    # Logging. Without an explicit setup Python's root logger sits at WARNING with
+    # no handlers, so every logger.info in the app is dropped — including the
+    # retention job's only record that it ran.
+    log_level: str = "INFO"
+
     # Tool config
     code_exec_timeout_seconds: int = 10
     code_exec_cpus: float = 1.0

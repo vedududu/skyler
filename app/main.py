@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -15,8 +16,20 @@ from app.db.retention import run_retention_job
 from app.db.session import SessionLocal
 
 
+def _configure_logging() -> None:
+    """Python's default root logger is WARNING with no handlers, so anything the
+    app logs below that vanishes — which left the retention job and other
+    background work with no observable evidence they ran at all."""
+    logging.basicConfig(
+        level=get_settings().log_level.upper(),
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        force=True,  # uvicorn installs its own handlers first; override them
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _configure_logging()
     retention_task = asyncio.create_task(run_retention_job(SessionLocal))
     yield
     retention_task.cancel()
