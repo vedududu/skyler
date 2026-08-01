@@ -6,7 +6,12 @@
 use_default_settings: true
 
 server:
-  secret_key: "c7528c72364ec91e31543419411529477f3dcbe75240d83f4f2bdad079b52985"
+  # Supplied at runtime via the SEARXNG_SECRET env var, bridged from the OS
+  # keyring by scripts/generate_env.py — this file is committed, and a secret
+  # in a committed file is a secret in the repo's history forever. Left empty
+  # so a misconfigured deployment fails closed rather than running on a
+  # publicly-known key.
+  secret_key: ""
   limiter: false  # single local user, no need for SearXNG's own rate limiting
 
 search:

@@ -50,6 +50,9 @@ services:
       - ./searxng:/etc/searxng:rw
     environment:
       SEARXNG_BASE_URL: http://localhost:8081/
+      # Bridged from the OS keyring by scripts/generate_env.py; searxng/settings.yml
+      # deliberately ships an empty secret_key so this must be supplied.
+      SEARXNG_SECRET: ${SEARXNG_SECRET}
     ports:
       - "127.0.0.1:8081:8080"
 

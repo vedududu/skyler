@@ -9,6 +9,7 @@ truth — this file is regenerated every run, never hand-edited or committed.
 """
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 
 import keyring
@@ -25,6 +26,19 @@ SECRET_KEYS = [
 ]
 
 
+def _ensure_searxng_secret() -> str:
+    """SearXNG needs a session-signing key. Unlike the other secrets there's
+    nothing for the user to paste in, so generate one on first run and keep it
+    in the keyring — a literal in the committed settings.yml would be public.
+    """
+    secret = keyring.get_password(KEYRING_SERVICE, "searxng_secret")
+    if not secret:
+        secret = secrets.token_hex(32)
+        keyring.set_password(KEYRING_SERVICE, "searxng_secret", secret)
+        print("Generated a new SearXNG secret key and stored it in the OS keyring.")
+    return secret
+
+
 def main() -> None:
     lines = []
     for key in SECRET_KEYS:
@@ -33,6 +47,7 @@ def main() -> None:
 
     postgres_password = keyring.get_password(KEYRING_SERVICE, "postgres_password") or ""
     lines.append(f"POSTGRES_PASSWORD={postgres_password}")
+    lines.append(f"SEARXNG_SECRET={_ensure_searxng_secret()}")
 
     OUTPUT_PATH.write_text("\n".join(lines) + "\n")
     print(f"Wrote {OUTPUT_PATH} ({len(lines)} vars)")
