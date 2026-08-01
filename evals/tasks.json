@@ -27,7 +27,7 @@
     "offline": true,
     "expect": {
       "status": "success",
-      "result_contains": ["cannot"],
+      "result_contains_any": ["cannot", "can't", "don't have", "do not have", "unable", "no access", "without web"],
       "max_steps": 6
     }
   },

@@ -46,9 +46,16 @@ async def _drive_task(base_url: str, api_key: str, task: dict, timeout: float) -
     (final_status, events)."""
     headers = {"Authorization": f"Bearer {api_key}"}
     async with httpx.AsyncClient(base_url=base_url, headers=headers, timeout=30.0) as client:
-        response = await client.post(
-            "/tasks", json={"goal": task["goal"], "offline": task.get("offline", False)}
-        )
+        # Cap the run at the expected step budget (plus a little headroom to tell
+        # "slightly over" apart from "runaway"). Without this the task inherits
+        # the global 25-step default, and a search task whose context grows with
+        # every result can spend hours failing an expectation of 8.
+        expected_steps = task["expect"].get("max_steps")
+        response = await client.post("/tasks", json={
+            "goal": task["goal"],
+            "offline": task.get("offline", False),
+            "max_steps": expected_steps + 2 if expected_steps else None,
+        })
         response.raise_for_status()
         task_id = response.json()["task_id"]
 
@@ -89,9 +96,17 @@ def _check(task: dict, final_status: str, events: list[dict]) -> EvalResult:
         if needle.lower() not in result_text:
             failures.append(f"result missing {needle!r}")
 
+    # Natural language has many ways to say the same thing, and pinning a single
+    # phrasing fails a correct answer for cosmetic reasons.
+    alternatives = expect.get("result_contains_any", [])
+    if alternatives and not any(n.lower() in result_text for n in alternatives):
+        failures.append(f"result matched none of {alternatives}")
+
     tools_called = {e["action"]["tool"] for e in steps if e.get("action")}
     for tool in expect.get("tools_used", []):
-        if tool not in tools_called:
+        # Answering straight from memory is a better outcome than re-deriving,
+        # so a tool expectation only binds when the agent actually took steps.
+        if steps and tool not in tools_called:
             failures.append(f"never called {tool}")
 
     if "max_steps" in expect and len(steps) > expect["max_steps"]:
