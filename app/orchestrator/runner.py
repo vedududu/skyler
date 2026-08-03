@@ -35,6 +35,7 @@ from app.orchestrator.events import (
     TaskCompleteEvent,
     TaskFailedEvent,
 )
+from app.orchestrator.grounding import GROUNDING_CHECK_ACTION, GroundingGate
 from app.orchestrator.loop_safety import RepeatedActionDetector
 from app.orchestrator.prompts import (
     MEMORY_EXTRACTION_SCHEMA,
@@ -160,11 +161,28 @@ class TaskRunner:
             ]
 
             goal, offline, source = task.goal, task.offline, task.source
+
+            # Built here, inside the session, because it reads the replayed
+            # steps: after the commit below they're expired, and touching them
+            # would lazy-load into the same MissingGreenlet this method already
+            # eager-loads to avoid. Replayed tool calls have to count, or a task
+            # resumed after its search would be told it never searched.
+            grounding = GroundingGate(goal, offline=offline)
+            for step in existing_steps:
+                if step.action_json:
+                    grounding.record_tool_use(
+                        step.action_json.get("tool", ""), step.observation_json
+                    )
+
             task.status = TaskStatus.running
             await session.commit()
 
         detector = RepeatedActionDetector(settings.repeated_action_threshold)
         tool_schemas = self._tools.schemas_for_task(offline=offline)
+
+        # Set for exactly one step after an offline grounding pushback; see the
+        # comment where it's raised for why asking nicely wasn't enough.
+        force_final_answer = False
 
         while True:
             if self._cancelled:
@@ -179,9 +197,13 @@ class TaskRunner:
                 return
 
             messages = _bounded_messages(system_prompt, step_blocks, settings.max_context_steps)
+            # No schemas means the action envelope offers only final_answer, so
+            # this is spent by the call itself whatever comes back.
+            step_tools = [] if force_final_answer else tool_schemas
+            force_final_answer = False
             try:
                 response = await self._interruptible(
-                    self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, tool_schemas)
+                    self._llm_router.backend_for(PROVIDER_LOCAL).step(messages, step_tools)
                 )
             except _TaskCancelled:
                 async for event in self._finish_cancelled():
@@ -194,6 +216,39 @@ class TaskRunner:
                 return
 
             if response.final_answer is not None:
+                # SPEC.md 6.8: a factual-recall answer with no source behind it
+                # gets handed back once for a second look. Costs a step, fires
+                # at most once per task, and never blocks the retry's answer.
+                correction = grounding.correction_for_final_answer()
+                if correction is not None:
+                    observation = {"ungrounded_final_answer": True, "guidance": correction}
+                    check_call = ToolCall(id=str(uuid.uuid4()), name=GROUNDING_CHECK_ACTION, arguments={})
+                    async with self._session_factory() as session:
+                        await self._persist_step(session, step_number, response, check_call, observation)
+                    step_blocks.append([
+                        ChatMessage(role="assistant", content=response.final_answer),
+                        ChatMessage(role="user", content=correction),
+                    ])
+                    # The offline correction says "do not call any tool" — and
+                    # the model does anyway. Measured live on "name the first
+                    # three presidents": it answered the pushback with
+                    # memory_recall, then again, then again, never answering
+                    # until the step budget ran out. Withholding the schemas
+                    # settles it in the grammar instead of in the prose: with
+                    # no tools in the envelope, final_answer is the only action
+                    # that can be emitted (app/llm/action_schema.py), so the
+                    # next step is an answer by construction. Online the
+                    # correction asks for a web_search, so tools stay offered.
+                    force_final_answer = offline
+                    yield StepEvent(
+                        step_number=step_number,
+                        thought=response.thought,
+                        action={"tool": GROUNDING_CHECK_ACTION, "arguments": {}},
+                        observation=observation,
+                    )
+                    step_number += 1
+                    continue
+
                 async for event in self._complete_task(goal, offline, source, response.final_answer):
                     yield event
                 return
@@ -231,6 +286,7 @@ class TaskRunner:
                     yield event
                 return
             detector.record(tool_call.name, tool_call.arguments, observation)
+            grounding.record_tool_use(tool_call.name, observation)
 
             async with self._session_factory() as session:
                 await self._persist_step(session, step_number, response, tool_call, observation)

@@ -134,6 +134,34 @@ All tools are defined once in a canonical JSON Schema form, translated per-backe
 - **Result shape:** list of `{title, url, snippet, published_date?}`.
 - **Failure modes:** network timeout, rate limit (429), no results. See §6.1 for retry policy. On exhausted retries, returns an observation: `{"error": "web_search_unavailable", "detail": "..."}` rather than raising — the agent reasons about it like any other observation.
 - **Offline mode:** tool is not registered at all when `offline=true`; if the model attempts to call it anyway (grammar shouldn't allow this, but as defense-in-depth) the dispatcher returns an immediate `tool_unavailable_offline` error observation without attempting network I/O.
+- **Not sufficient on its own.** Snippets are short and frequently do not contain the answer, so `web_search` alone leaves the agent looking at a results page it cannot click through. Measured: asked for the first three PMs of India, none of the five returned snippets contained any of the three names, and the model reported that the results "confirmed" its own fabrication. `fetch_page` (§5.4) is the click-through, and the §6.8 online correction directs the model through both in sequence.
+
+### 5.4 `fetch_page`
+
+```json
+{
+  "name": "fetch_page",
+  "description": "Open one URL from a web_search result and read its text.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "url": {"type": "string"},
+      "query": {"type": "string", "description": "What you're looking for; selects which passage is returned"},
+      "max_chars": {"type": "integer", "default": 6000, "minimum": 500, "maximum": 20000}
+    },
+    "required": ["url"]
+  }
+}
+```
+- **Result shape:** `{url, title, text, truncated, total_chars}`.
+- **Extraction:** stdlib `html.parser`, no new dependency. Three things carry it, each added after the simpler version was measured failing on the motivating page:
+  - **Main-content isolation.** Only the article body is kept (`<main>`/`<article>`/`role=main`/`id=mw-content-text`, ranked so an inner container wins over an outer one). Necessary because MediaWiki's `id="content"` still wraps the title bar and 48-language selector.
+  - **Boilerplate class stripping** (navbox, infobox, reflist, toc, …), matched on whole class tokens. Navboxes are `<table>`s, so they survive cell-joining as single enormous lines dense with exactly the terms a factual query uses, and outscore the answer table.
+  - **Table rows kept as one line**, cells joined with ` | `, with block tags *inside* a cell suppressed — MediaWiki wraps cell contents in `<div>`, which otherwise shatters each row into one-word lines indistinguishable from a nav list.
+- **Relevance window:** pages are far larger than the context budget (the motivating page is ~18k chars of article text against an 8192-token context), and the answer is rarely at the top, so returning the head of the document is not viable. With `query`, the returned passage is the `max_chars` window maximising IDF-weighted term matches, tie-broken toward *centring* the matches — an earliest-window tie-break puts the match on the last line and drops everything after it, which is fatal on exactly the list pages this tool is for. Without `query`, falls back to the head.
+- **SSRF guard (required, not hardening):** URLs come from a model reading untrusted search results, and this process has the Docker socket mounted (§9). Every hop — including each redirect, followed manually for this reason — is rejected unless the scheme is http/https and the hostname resolves to a public address. Blocks loopback, RFC1918, the Docker bridge, and the `169.254.169.254` metadata endpoint.
+- **Other limits:** 2MB body cap (streamed), 3 redirects, 15s timeout, and only `text/html`, `text/plain`, `application/xhtml+xml`, `application/json` content types — anything else returns `unsupported_content_type` rather than mojibake the model would try to reason about.
+- **Offline mode:** same as `web_search` — not registered at all, and rejected by the dispatcher as defense-in-depth.
 
 ### 5.2 `code_execution`
 
@@ -228,6 +256,24 @@ Two independent safety nets, checked every step:
 ### 6.7 Resource exhaustion in generated code
 
 Fully handled by the sandbox's own limits (§5.2): CPU/memory caps + timeout + watchdog kill. This is treated as a normal tool result (`timed_out: true`), not a system error.
+
+### 6.8 Ungrounded factual recall
+
+Asked offline to "name the PMs of India alphabetically", the local model invented names and the loop accepted them. Measured against the same prompt, a 14B model (Phi-4) recalled far more real entries but still fabricated two of sixteen — so this is a property of the class of model, not of its size, and is handled in the orchestrator rather than by scaling the model.
+
+- A **grounding gate** classifies the goal once, up front, as factual recall or not. The test is a conservative regex (`app/orchestrator/grounding.py`), not an LLM call: at ~6 tok/s a classifier would tax every task to decide something this narrow, so the patterns are tuned to miss ambiguous phrasing rather than over-trigger. Computation ("compute the sum of primes below 1000") and questions about the user's own files explicitly do not qualify.
+- If the goal is factual recall and the model offers a final answer with **no successful `web_search` observation** anywhere in the task, the answer is handed back once with the absence of a source made explicit. Online, it is told to search; offline — where §6.6 leaves no lookup available — it is told to answer anyway from its own knowledge, omitting anything it is unsure genuinely exists, and to close by noting it could not verify the answer offline.
+- The offline pushback has to hold two lines at once, and each was lost while fixing the other. It must forbid **refusing** — told merely to "keep only what you are certain of and say you could not verify it", the model answered "I could not verify this offline" to *name the first three US presidents*, which it plainly knows. And it must forbid **tool-hunting** — told not to call a tool, it called one anyway, looping on `memory_recall` until the step budget ran out. Trading confabulation for a refusal, or for a loop, is not a fix; the target is a partial answer that is visibly hedged.
+- Only the first of those is left to wording. The second is **enforced in the grammar**: the step following an offline pushback is offered *no tool schemas at all*, so the action envelope (§3.1) admits only `final_answer` and the model cannot emit a tool call even if it tries. The instruction not to call a tool is kept in the text anyway, so the constraint reads as intended rather than as an inexplicable dead end. This applies offline only — online the correction asks for a `web_search`, so withholding the schemas would make the instruction impossible to follow.
+- `web_search` and `fetch_page` (§5.4) are the **only** grounding sources. The other two tools were both observed laundering the model's own recall into apparent evidence, unprompted, on the first attempt:
+  - `memory_recall` returns real data, but semantic memory holds facts about the user and episodic memory holds past task summaries — neither contains world knowledge. Asked for "the PMs of India" it returned `prefers_concise_answers` plus a summary of the earlier run that fabricated the list.
+  - `code_execution` runs in a sandbox with no network (§5.2), so it can derive but never look up. Asked for the first three US presidents it ran `print(['George Washington', 'John Adams', 'Thomas Jefferson'][:3])` — recalled names, hardcoded, executed, and returned as "output".
+- A consequence worth stating plainly: **offline, a factual-recall answer can never be grounded**, so it always draws the one pushback. That is intended. With no lookup available, "say what you're sure of and flag the rest" is the only honest answer there is.
+- The gate fires **at most once per task**, and never rejects the revised answer. Litigating the retry would trade a confabulation loop for a self-doubt loop and burn a step budget that is already tight on local hardware.
+- A failed tool call does not count as grounding: a search that errored leaves the model exactly as unsourced as before it tried.
+- The pushback is persisted as a normal step with `action_json.tool = "grounding_check"`, so it appears in the trace and, on crash-resume, tells the gate it has already fired. `grounding_check` is never registered in the ToolRegistry — the model cannot call it.
+
+This enforces a checkable property (a factual answer is sourced, or is visibly hedged), not truth. Nothing here verifies that a grounded answer is actually correct.
 
 ---
 

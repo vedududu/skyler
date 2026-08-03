@@ -54,7 +54,7 @@ class LocalLLMBackend(LLMBackend):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=settings.local_llm_timeout_seconds) as client:
                 response = await client.post(
                     f"{settings.local_llm_base_url}/v1/chat/completions", json=payload
                 )

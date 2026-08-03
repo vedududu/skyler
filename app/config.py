@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     # catches loops even when their earlier occurrences have scrolled out.
     max_context_steps: int = 8
 
+    # Wall clock for one local completion, covering prompt prefill as well as
+    # generation. Raised from 120s after `fetch_page` (SPEC.md 5.4) started
+    # putting real page text into observations: on the target CPU-only hardware
+    # a few thousand extra prompt tokens push prefill past two minutes, and the
+    # old ceiling turned "this step is slow" into `task_failed` — the worst
+    # outcome available, since the agent had by then fetched the right page.
+    # Generous on purpose; the step cap and repeated-action detector are what
+    # bound a runaway task, not this.
+    local_llm_timeout_seconds: float = 300.0
+
     # Budget caps (USD)
     daily_budget_usd: float = 5.0
     monthly_budget_usd: float = 50.0

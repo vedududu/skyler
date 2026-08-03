@@ -25,6 +25,30 @@ WEB_SEARCH_SCHEMA: dict[str, Any] = {
     },
 }
 
+FETCH_PAGE_SCHEMA: dict[str, Any] = {
+    "name": "fetch_page",
+    "description": (
+        "Open one URL from a web_search result and read its text. web_search only "
+        "returns short snippets; when the answer isn't in a snippet, fetch the most "
+        "promising result's URL with this. Always pass `query` describing what you "
+        "are looking for — long pages are truncated to the passage matching it. "
+        "Only available when online (not registered at all in offline mode)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Absolute http(s) URL, normally taken from a web_search result"},
+            "query": {
+                "type": "string",
+                "description": "What you're looking for on the page; selects which passage is returned",
+            },
+            "max_chars": {"type": "integer", "default": 4000, "minimum": 500, "maximum": 8000},
+        },
+        "required": ["url"],
+        "additionalProperties": False,
+    },
+}
+
 CODE_EXECUTION_SCHEMA: dict[str, Any] = {
     "name": "code_execution",
     "description": (
@@ -58,11 +82,19 @@ MEMORY_RECALL_SCHEMA: dict[str, Any] = {
     },
 }
 
-ALL_TOOL_SCHEMAS: list[dict[str, Any]] = [WEB_SEARCH_SCHEMA, CODE_EXECUTION_SCHEMA, MEMORY_RECALL_SCHEMA]
+ALL_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    WEB_SEARCH_SCHEMA,
+    FETCH_PAGE_SCHEMA,
+    CODE_EXECUTION_SCHEMA,
+    MEMORY_RECALL_SCHEMA,
+]
+
+# Both reach the network, so both are withheld offline (SPEC.md 5.1 / 5.4 / 6.6).
+ONLINE_ONLY_TOOLS = frozenset({"web_search", "fetch_page"})
 
 
 def schemas_for_task(*, offline: bool) -> list[dict[str, Any]]:
-    """web_search is not registered at all when offline (SPEC.md 5.1 / 6.6)."""
+    """Network tools are not registered at all when offline (SPEC.md 5.1 / 5.4 / 6.6)."""
     if offline:
-        return [s for s in ALL_TOOL_SCHEMAS if s["name"] != "web_search"]
+        return [s for s in ALL_TOOL_SCHEMAS if s["name"] not in ONLINE_ONLY_TOOLS]
     return list(ALL_TOOL_SCHEMAS)

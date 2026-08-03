@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.memory.manager import MemoryManager
 from app.tools.base import Tool
 from app.tools.code_execution import CodeExecutionTool
+from app.tools.fetch_page import FetchPageTool
 from app.tools.memory_recall import MemoryRecallTool
-from app.tools.schemas import schemas_for_task
+from app.tools.schemas import ONLINE_ONLY_TOOLS, schemas_for_task
 from app.tools.web_search import WebSearchTool
 
 
@@ -18,6 +19,7 @@ class ToolRegistry:
     def __init__(self, session_factory: Callable[[], AsyncSession], memory_manager: MemoryManager) -> None:
         self._tools: dict[str, Tool] = {
             "web_search": WebSearchTool(),
+            "fetch_page": FetchPageTool(),
             "code_execution": CodeExecutionTool(),
             "memory_recall": MemoryRecallTool(session_factory, memory_manager),
         }
@@ -35,10 +37,10 @@ class ToolRegistry:
                 cancel()
 
     async def dispatch(self, name: str, args: dict[str, Any], *, offline: bool) -> dict[str, Any]:
-        if offline and name == "web_search":
-            # Defense-in-depth: grammar/schema shouldn't offer this tool at all when
+        if offline and name in ONLINE_ONLY_TOOLS:
+            # Defense-in-depth: grammar/schema shouldn't offer these tools at all when
             # offline, but reject explicitly rather than attempting network I/O.
-            return {"error": "tool_unavailable_offline", "detail": "web_search is disabled in offline mode"}
+            return {"error": "tool_unavailable_offline", "detail": f"{name} is disabled in offline mode"}
 
         tool = self._tools.get(name)
         if tool is None:

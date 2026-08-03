@@ -12,10 +12,16 @@ import pytest
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db.models import Escalation, Task, TaskStatus
+from app.db.models import Escalation, Task, TaskStatus, TaskStep
 from app.llm.base import ChatMessage, LLMResponse, ToolCall, Usage
 from app.memory.manager import MemoryContext
-from app.orchestrator.events import ApprovalNeededEvent, TaskCompleteEvent, TaskFailedEvent
+from app.orchestrator.events import (
+    ApprovalNeededEvent,
+    StepEvent,
+    TaskCompleteEvent,
+    TaskFailedEvent,
+)
+from app.orchestrator.grounding import GROUNDING_CHECK_ACTION
 from app.orchestrator.runner import TaskRunner
 from app.tools.base import ToolDispatchError
 
@@ -25,9 +31,11 @@ class FakeBackend:
         self._responses = list(responses)
         self._extraction = extraction if extraction is not None else {"episode_summary": "did a thing", "facts": []}
         self.message_counts: list[int] = []  # len(messages) seen on each step() call
+        self.tool_names_offered: list[list[str]] = []  # per step() call, for the grounding gate
 
     async def step(self, messages, tool_schemas):
         self.message_counts.append(len(messages))
+        self.tool_names_offered.append([s["name"] for s in tool_schemas])
         if len(self._responses) > 1:
             return self._responses.pop(0)
         return self._responses[0]  # keep returning the last one if exhausted
@@ -59,7 +67,12 @@ class FakeToolRegistry:
         self.cancel_calls = 0
 
     def schemas_for_task(self, *, offline):
-        return []
+        # Non-empty so "which tools were offered on this step" is observable —
+        # the grounding gate withholds them for one step (SPEC.md 6.8).
+        schemas = [{"name": "memory_recall", "parameters": {"type": "object", "properties": {}}}]
+        if not offline:
+            schemas.append({"name": "web_search", "parameters": {"type": "object", "properties": {}}})
+        return schemas
 
     async def dispatch(self, name, args, *, offline):
         if self._dispatch_delay:
@@ -89,9 +102,9 @@ class FakeBudgetTracker:
         return self._has_budget
 
 
-async def _make_task(session_factory, **kwargs) -> uuid.UUID:
+async def _make_task(session_factory, *, goal: str = "test goal", **kwargs) -> uuid.UUID:
     async with session_factory() as session:
-        task = Task(goal="test goal", **kwargs)
+        task = Task(goal=goal, **kwargs)
         session.add(task)
         await session.commit()
         return task.id
@@ -333,3 +346,129 @@ async def test_budget_exceeded_skips_approval_and_stays_local(session_factory):
     assert not any(isinstance(e, ApprovalNeededEvent) for e in events)
     assert isinstance(events[-1], TaskFailedEvent)
     assert events[-1].reason == "max_steps_exceeded"
+
+
+# --- Grounding gate (SPEC.md 6.8) -------------------------------------------
+# Regression cover for a real failure: asked offline to name India's PMs, the
+# local model invented names and the loop accepted them without a murmur.
+
+_RECALL_GOAL = "name the PMs of India alphabetically"
+
+
+async def test_ungrounded_factual_answer_is_handed_back_once(session_factory):
+    task_id = await _make_task(session_factory, goal=_RECALL_GOAL, offline=True)
+    backend = FakeBackend([
+        _final_answer_response("Gandhi, Nehru; V P Singh; V P Singh"),
+        # What the offline pushback asks for: a hedged partial answer. Not a
+        # bare "I could not verify this offline" — that refusal is the failure
+        # mode the correction wording exists to rule out (SPEC.md 6.8).
+        _final_answer_response(
+            "Indira Gandhi, Jawaharlal Nehru, V P Singh — I could not verify "
+            "this offline, and the list may be incomplete."
+        ),
+    ])
+    runner = TaskRunner(
+        task_id, session_factory, FakeLLMRouter(backend),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    checks = [e for e in events if isinstance(e, StepEvent) and e.action["tool"] == GROUNDING_CHECK_ACTION]
+    assert len(checks) == 1
+    assert checks[0].observation["ungrounded_final_answer"] is True
+
+    # The task still finishes, on the revised answer rather than the invented one.
+    assert isinstance(events[-1], TaskCompleteEvent)
+    assert events[-1].result.startswith("Indira Gandhi, Jawaharlal Nehru, V P Singh")
+    assert "could not verify this offline" in events[-1].result
+
+    # And the pushback is in the persisted trace, not just the event stream.
+    async with session_factory() as session:
+        steps = (await session.execute(
+            select(TaskStep).where(TaskStep.task_id == task_id).order_by(TaskStep.step_number)
+        )).scalars().all()
+        assert [s.action_json["tool"] for s in steps] == [GROUNDING_CHECK_ACTION]
+
+
+async def test_offline_pushback_withholds_tools_for_exactly_one_step(session_factory):
+    """Told "do not call any tool", the model called one anyway — live, it
+    looped on memory_recall until the step budget ran out. So the step after an
+    offline pushback is offered no tools at all: `build_action_envelope_schema`
+    then leaves final_answer as the only action the grammar admits.
+    """
+    task_id = await _make_task(session_factory, goal=_RECALL_GOAL, offline=True)
+    backend = FakeBackend([
+        _final_answer_response("Gandhi, Nehru; V P Singh; V P Singh"),
+        _final_answer_response("Nehru, Shastri — unverified offline."),
+    ])
+    runner = TaskRunner(
+        task_id, session_factory, FakeLLMRouter(backend),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    assert isinstance(events[-1], TaskCompleteEvent)
+    # Step 1 saw the normal offline toolset; step 2 — the retry — saw nothing.
+    assert backend.tool_names_offered[0] == ["memory_recall"]
+    assert backend.tool_names_offered[1] == []
+
+
+async def test_online_pushback_keeps_tools_so_the_model_can_search(session_factory):
+    """The mirror of the test above: online the correction asks for a
+    web_search, so withholding the tools would make it impossible to comply."""
+    task_id = await _make_task(session_factory, goal=_RECALL_GOAL, offline=False)
+    backend = FakeBackend([
+        _final_answer_response("Gandhi, Nehru; V P Singh; V P Singh"),
+        _tool_call_response("web_search", {"query": "prime ministers of india"}),
+        _final_answer_response("Nehru, Shastri, Gandhi, ..."),
+    ])
+    runner = TaskRunner(
+        task_id, session_factory, FakeLLMRouter(backend),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    assert isinstance(events[-1], TaskCompleteEvent)
+    assert "web_search" in backend.tool_names_offered[1]
+
+
+async def test_searched_answer_is_accepted_without_pushback(session_factory):
+    task_id = await _make_task(session_factory, goal=_RECALL_GOAL)
+    backend = FakeBackend([
+        _tool_call_response("web_search", {"query": "prime ministers of india"}),
+        _final_answer_response("Nehru, Shastri, Gandhi, ..."),
+    ])
+    runner = TaskRunner(
+        task_id, session_factory, FakeLLMRouter(backend),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    assert not any(
+        isinstance(e, StepEvent) and e.action["tool"] == GROUNDING_CHECK_ACTION for e in events
+    )
+    assert isinstance(events[-1], TaskCompleteEvent)
+
+
+async def test_non_recall_goal_is_never_gated(session_factory):
+    """The gate must not touch tasks that were already working — this goal is
+    factual-sounding but derivable, and Qwen answers it correctly today."""
+    task_id = await _make_task(
+        session_factory, goal="compute the sum of primes below 1000", offline=True
+    )
+    runner = TaskRunner(
+        task_id, session_factory, FakeLLMRouter(FakeBackend([_final_answer_response("76127")])),
+        FakeToolRegistry(), FakeMemoryManager(), FakeBudgetTracker(),
+    )
+
+    events = [event async for event in runner.run()]
+
+    assert not any(
+        isinstance(e, StepEvent) and e.action["tool"] == GROUNDING_CHECK_ACTION for e in events
+    )
+    assert isinstance(events[-1], TaskCompleteEvent)
+    assert events[-1].result == "76127"
